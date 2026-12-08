@@ -9,8 +9,9 @@ so at the top, with the source path.
 
 Adapted: CoreDevice request building, stopping streams by `RemoteSSRC`, the media-session
 bring-up, HID input timing (including the wait after attaching a keyboard), `getdisplayinfo` parsing, the accessibility subscription, NSKeyedArchive reader, dump format,
-attribute table and tree walk (`crates/core/src/coredevice.rs`, `media.rs`, `input.rs`,
-`display.rs`, `ax/`, `video.rs`, `mp4.rs`, `record.rs`).
+attribute table and tree walk, the log capture's entry shape, app filter and ring buffer
+(`crates/core/src/coredevice.rs`, `media.rs`, `input.rs`, `display.rs`, `ax/`, `video.rs`, `mp4.rs`,
+`record.rs`, `syslog.rs`).
 
 ```text
 MIT License

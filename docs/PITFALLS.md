@@ -18,7 +18,7 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Connection and tunnel | #3, #4, #16, #50, #55 |
 | Screenshots | #5 |
 | Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76, #77, #79 |
-| Display info | #9, #27, #70, #73, #78, #79 |
+| Display info | #9, #27, #70, #73, #78, #79, #82 |
 | Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71, #78, #79, #80 |
 | Daemon | #14, #23, #77, #78 |
 | Device settings | #24 |
@@ -26,6 +26,7 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65, #74 |
 | Keyboard, typing and clipboard | #35, #36, #37, #38, #39, #40, #41, #42, #44, #72 |
 | Windows host | #51, #52, #53, #54, #57, #59, #64 |
+| Device log and rotation (not yet seen on a device) | #81, #82 |
 
 ## Entries
 
@@ -1732,3 +1733,55 @@ longer contains) the text. A reading after input already waits for the device's 
 (#12), so no extra delay comes before the first one. The device lock is held only while each reading
 runs, so the viewer's touches go on during a wait. Not yet timed on our devices: how many readings a
 typical navigation takes this way.
+
+### 81. The device's log has every app's entries; borrowed observations on its stream
+
+`syslog` reads the device's unified log through `com.apple.os_trace_relay` (lockdown, over USB) or
+its RSD shim `com.apple.os_trace_relay.shim.remote` (over Wi-Fi, where a device paired with
+DeviceSteer itself has no usbmuxd lockdown). Asked without a pid, the relay sends **every
+process's entries**: messages, notifications, account and network details of every app on the
+device. So:
+
+- **A capture must name whose entries it keeps** (`--process`, `--app` or `--pid`); one without is
+  refused (`syslog::Filter::check`). The filter is applied as entries arrive; nothing else is kept.
+- **Nothing is written to disk.** The capture lives in the daemon's memory (at most 20,000 entries,
+  about 16 MB), ends with `syslog stop` or with the agent session it was started in, and dies with
+  the daemon. iphone-cli's capture can write a JSON Lines file; ours can't, on purpose.
+- Messages are cut at 500 characters in a reading.
+
+Not yet seen on our devices, reported by iphone-cli (`src/syslog.rs`), and why the code is shaped
+the way it is:
+
+- Unfiltered over Wi-Fi the device sent about 4,800 entries/s (1.4 MB/s). That shares the Wi-Fi
+  tunnel with the live screen and input; `--pid` makes the device send one process only.
+- A relay connection that was dropped without a reset held the next capture for about 30 s. Our
+  userspace TCP stack sends a FIN on drop, not a reset; a capture that has seen nothing after 5 s
+  says this may be why (`hint`).
+- idevice passes the device's microseconds to a constructor that takes nanoseconds, so the
+  sub-second part it returns is in microseconds (`syslog::Entry::from_log`).
+- An entry the parser can't read costs only that entry, except a missing leading byte, after which
+  the stream has lost its place and the capture ends.
+
+Check on a device: both transports, the 30 s delay after `stop` and a new `start`, `--app` with an
+app extension, and how much an unfiltered stream slows the live screen over Wi-Fi.
+
+### 82. Turning the device without moving it: `devicecontrol`
+
+CoreDevice's `com.apple.coredevice.devicecontrol` takes `OrientationRequest {rotate: left|right}`
+(idevice `core_device::OrientationServiceClient`) and answers with `currentDeviceOrientation`,
+`currentDeviceNonFlatOrientation` and `currentDeviceOrientationLocked`. It turns the device's
+orientation as the sensors would; the interface follows only where the app in front rotates.
+pymobiledevice3's notes (commit `b96079bb`) say it turns even with rotation lock on. There is no
+call to read the orientation without turning, or to set one outright.
+
+- **`rotate` counts its own quarter turns** (`Device::turns` in the daemon) so `rotate restore`
+  can undo them with the fewest turns (`rotate::undo`). The count lives in the daemon and is lost
+  when it exits; a turn the person makes by hand isn't in it.
+- `rotate` waits up to 1.5 s for the display poll's rotation to change (#27) and says in a `note`
+  whether the screen turned. Refs read before the turn are then refused by the display check of
+  #79; `rotate --settle` reads the turned screen as other inputs do (#80).
+- `session finish` adds a `note` while the count isn't back to zero.
+
+Not yet seen on our devices: whether the turn lasts until the device is moved (or the sensors win
+at once), what rotation lock changes, the home screen of an iPad and a foldable's panels, and
+whether the service needs the Developer Disk Image.

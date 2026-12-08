@@ -343,6 +343,26 @@ enum Command {
         #[command(subcommand)]
         action: Option<SettingsAction>,
     },
+    /// Turn the device a quarter turn left (counter-clockwise) or right, as if the person turned
+    /// it; `restore` undoes the turns `rotate` made. Without a direction, prints how far `rotate`
+    /// has turned it and the screen's orientation.
+    Rotate {
+        #[command(flatten)]
+        target: Target,
+        /// left, right or restore.
+        direction: Option<String>,
+        #[command(flatten)]
+        settle: Settle,
+    },
+    /// The device's log, for the developer of the app under test: a capture of the named
+    /// processes' or apps' entries, kept in the daemon's memory (never on disk) and read with a
+    /// cursor. It holds private data: name only the app you are working on.
+    Syslog {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: SyslogAction,
+    },
     /// An agent session: one per goal and device. The viewer shows it, and the person watching
     /// can take over or stop it. `start` prints the id the other commands take with --session.
     Session {
@@ -506,6 +526,42 @@ enum RecordAction {
         #[arg(long)]
         seconds: Option<f64>,
     },
+}
+
+#[derive(Subcommand)]
+enum SyslogAction {
+    /// Start a capture. Name whose entries to keep: --process, --app or --pid (one is required).
+    Start {
+        /// An executable's file name, such as `Example` (not the display name or a path).
+        /// Repeat for more.
+        #[arg(long)]
+        process: Vec<String>,
+        /// An installed app's bundle id: its executable and its extensions. Repeat for more.
+        #[arg(long)]
+        app: Vec<String>,
+        /// Only this process id; the device then sends nothing else.
+        #[arg(long)]
+        pid: Option<u32>,
+        /// The lowest level kept: debug, info, notice, error or fault (default: every level).
+        #[arg(long)]
+        level: Option<String>,
+    },
+    /// Print kept entries newer than --after (a `seq` or the last `cursor`), oldest first.
+    Read {
+        /// Return entries after this seq; pass the previous result's `cursor`.
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+        /// Only entries whose message contains this text (case ignored).
+        #[arg(long)]
+        contains: Option<String>,
+        /// At most this many entries (1 to 1000).
+        #[arg(long, default_value_t = 100)]
+        max: u64,
+    },
+    /// What the capture received and keeps.
+    Status,
+    /// End the capture and drop what it kept.
+    Stop,
 }
 
 #[derive(Subcommand)]
@@ -828,6 +884,22 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         }
         Command::Record { target, action: RecordAction::Stop } if !target.no_daemon => {
             target.client().await?.request("record_stop", json!({})).await?
+        }
+        Command::Rotate { target, direction, settle } => match direction {
+            Some(d) => target.client().await?.request("rotate", json!({ "direction": d, "settle": settle.settle })).await?,
+            None if settle.settle => anyhow::bail!("--settle goes with a direction: rotate left, right or restore"),
+            None => target.client().await?.request("rotate_status", json!({})).await?,
+        },
+        Command::Syslog { target, action } => {
+            let (cmd, args) = match action {
+                SyslogAction::Start { process, app, pid, level } => {
+                    ("syslog_start", json!({ "process": process, "app": app, "pid": pid, "level": level }))
+                }
+                SyslogAction::Read { after, contains, max } => ("syslog_read", json!({ "after": after, "contains": contains, "max": max })),
+                SyslogAction::Status => ("syslog_status", json!({})),
+                SyslogAction::Stop => ("syslog_stop", json!({})),
+            };
+            target.client().await?.request(cmd, args).await?
         }
         Command::Settings { target, action } if !target.no_daemon => match action {
             None => target.client().await?.request("settings", json!({})).await?,
