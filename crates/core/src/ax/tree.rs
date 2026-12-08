@@ -83,6 +83,9 @@ impl Rect {
     }
 }
 
+/// One element in a [`Screen::signature`]: role, label, value and frame in whole points.
+pub type Signature = (String, Option<String>, Option<String>, Option<(i64, i64, i64, i64)>);
+
 /// How far a tap keeps from elements drawn over the one it means (see [`Screen::tap_point`]).
 const COVER_MARGIN: f64 = 24.0;
 
@@ -518,6 +521,30 @@ impl Screen {
         Some(center)
     }
 
+    /// What the screen shows, to tell two readings apart: each element's role, label, value and
+    /// frame rounded to a point, in reading order. Refs are left out (they are only positions),
+    /// and so are identifiers, which only the second pass has. Two readings in a row with the same
+    /// signature mean the screen holds still. Adapted from iphone-cli `src/ax/tree.rs`
+    /// (`Screen::signature`), MIT, see THIRD_PARTY_NOTICES.md.
+    pub fn signature(&self) -> Vec<Signature> {
+        let round = |f: Rect| (f.x.round() as i64, f.y.round() as i64, f.w.round() as i64, f.h.round() as i64);
+        self.elements
+            .iter()
+            .map(|e| (e.role.clone(), e.label.clone(), e.value.clone(), e.frame.map(round)))
+            .collect()
+    }
+
+    /// The elements whose label or value contains `text`, ignoring case: what `wait --text`
+    /// waits for.
+    pub fn with_text(&self, text: &str) -> Vec<&Element> {
+        let wanted = clean(text).to_lowercase();
+        if wanted.is_empty() {
+            return Vec::new();
+        }
+        let has = |t: &Option<String>| t.as_deref().is_some_and(|t| t.to_lowercase().contains(&wanted));
+        self.elements.iter().filter(|e| has(&e.label) || has(&e.value)).collect()
+    }
+
     /// The element a `tap` target names: `@eN`, or a label (exact first, then case-insensitive,
     /// then a unique substring). Errors say what to do when there are none or several.
     pub fn find(&self, target: &str) -> Result<&Element, String> {
@@ -870,6 +897,31 @@ mod tests {
         s.apps = vec![AppInfo { pid: 1, name: Some("App".into()), bundle_id: None, system: false, hosted: false, window: None }];
         s.name_processes(|_| ProcName::default());
         assert_eq!(s.note, None);
+    }
+
+    #[test]
+    fn signatures_ignore_refs_and_subpoint_moves() {
+        let a = screen(vec![el(1, "button", "OK"), el(2, "text", "Hello")]);
+        let mut b = a.clone();
+        b.elements[0].reference = "@e7".into();
+        b.elements[0].frame.as_mut().unwrap().x += 0.2;
+        b.elements[1].identifier = Some("greeting".into());
+        assert_eq!(a.signature(), b.signature());
+        b.elements[1].frame.as_mut().unwrap().y += 12.0;
+        assert_ne!(a.signature(), b.signature());
+        let mut c = a.clone();
+        c.elements[1].value = Some("1".into());
+        assert_ne!(a.signature(), c.signature());
+    }
+
+    #[test]
+    fn with_text_matches_labels_and_values_ignoring_case() {
+        let mut s = screen(vec![el(1, "button", "Wi-Fi"), el(2, "text", "Bluetooth")]);
+        s.elements[1].value = Some("On".into());
+        assert_eq!(s.with_text("wi-fi").len(), 1);
+        assert_eq!(s.with_text("ON").len(), 1);
+        assert!(s.with_text("Cellular").is_empty());
+        assert!(s.with_text("  ").is_empty());
     }
 
     #[test]

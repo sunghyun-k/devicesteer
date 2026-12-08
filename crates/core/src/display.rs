@@ -167,6 +167,22 @@ impl Display {
         self.unique_id == other.unique_id && self.display_id == other.display_id
     }
 
+    /// How the screen changed since `earlier`, in a few words, if it did in a way that moves
+    /// what is on it: another panel (a foldable folded or unfolded, PITFALLS #47), a turn
+    /// (PITFALLS #27) or another size. Refs from a reading taken on `earlier` point at the wrong
+    /// places then (PITFALLS #79).
+    pub fn moved_from(&self, earlier: &Display) -> Option<&'static str> {
+        if !self.same_panel(earlier) {
+            Some("the device switched screens (folded or unfolded)")
+        } else if self.rotation != earlier.rotation {
+            Some("the screen turned")
+        } else if self.size() != earlier.size() {
+            Some("the screen changed size")
+        } else {
+            None
+        }
+    }
+
     /// Touch-report coordinates (0..=65535 across the panel) for a point on the screen as the user
     /// sees it. Out-of-range points are clamped: the device drops them silently (PITFALLS #6).
     pub fn report_point(&self, (x, y): (f64, f64)) -> (u16, u16) {
@@ -354,6 +370,19 @@ mod tests {
             touch_rotation: Rotation::R0,
             foldable: false,
         }
+    }
+
+    #[test]
+    fn a_turn_or_another_panel_moves_the_screen() {
+        let upright = display(Rotation::R0);
+        assert_eq!(upright.moved_from(&upright.clone()), None);
+        assert_eq!(display(Rotation::R90).moved_from(&upright), Some("the screen turned"));
+        // Upside down keeps the size but not the places.
+        assert_eq!(display(Rotation::R180).moved_from(&upright), Some("the screen turned"));
+        let cover = Display { unique_id: "2".into(), display_id: Some(2), ..upright.clone() };
+        assert!(cover.moved_from(&upright).is_some_and(|w| w.contains("folded")));
+        let bigger = Display { panel: (500.0, 900.0), ..upright.clone() };
+        assert_eq!(bigger.moved_from(&upright), Some("the screen changed size"));
     }
 
     #[test]

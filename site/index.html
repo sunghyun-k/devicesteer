@@ -364,7 +364,8 @@ export DEVICESTEER_SESSION=s4f9a21
 
 devicesteer screenshot -o screen.png
 devicesteer ui            <span class="c"># elements with @eN refs</span>
-devicesteer tap @e12 --label "open Display settings"
+devicesteer tap @e12 --label "open Display settings" --settle
+devicesteer wait --text "Dark"   <span class="c"># until it shows</span>
 
 <span class="c"># needs a person? hand off with a reason</span>
 devicesteer session handoff --reason "enter the passcode"

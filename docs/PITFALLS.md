@@ -17,10 +17,10 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Screen streams (displayservice) | #1, #2, #7, #11, #13, #27, #28, #65 |
 | Connection and tunnel | #3, #4, #16, #50, #55 |
 | Screenshots | #5 |
-| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76 |
-| Display info | #9, #27, #70, #73 |
-| Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71 |
-| Daemon | #14, #23 |
+| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76, #77, #79 |
+| Display info | #9, #27, #70, #73, #78, #79 |
+| Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71, #78, #79, #80 |
+| Daemon | #14, #23, #77, #78 |
 | Device settings | #24 |
 | Viewer | #15, #18, #23, #26, #27, #29, #33, #34, #57, #64, #69 |
 | Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65, #74 |
@@ -1657,3 +1657,78 @@ To check on a device (then write what was seen as a new entry):
    Control Center, `--edge left` goes back. Whether the shares are right (and in which
    orientation), whether it works without a media stream, what iOS versions and disk images offer
    the digitizer feature, and Wi-Fi timing.
+
+### 77. Keep-awake: a press of an empty consumer usage, opt-in and only while unlocked
+
+**Not yet observed on our devices**; the defaults are conservative until it is. An agent reads the
+screen and thinks for tens of seconds between inputs, and a device with a short Auto-Lock locks
+itself meanwhile: the next input lands on the lock screen. Another project built on idevice
+(agent-iphone, its notes and code, read only) keeps the device awake by pressing consumer page
+`0x0C`, usage `0x00` (no function) on `hid.indigo`, down then up, every 12 s while an agent works,
+and reports that it opens no screen-sharing stream and leaves the camera and the on-screen keyboard
+alone. That `hid.indigo` buttons work without a media stream we did see (#7).
+
+What DeviceSteer does with it (`lock::KeepAwake`, `Daemon::keep_awake_tick`):
+
+- **Only when asked**: `session start --keep-awake`. Unknown until seen: whether every iOS build
+  takes the press as activity and nothing else, and whether the screen-sharing stream the daemon
+  keeps for input (#7) already holds Auto-Lock off by itself.
+- **Only while the agent drives** (owner `agent`). It stops on handoff, take over and finish:
+  when the person has the device, they decide when it locks.
+- **Only while the device says it is unlocked** (`getlockstate`, #78), asked right before each
+  press: a press might wake a device the owner just locked with the side button. When the device
+  doesn't say (#78), keep-awake pauses; `session status` shows `keep_awake` with the reason.
+- **Only after 15 s with no input** from any client (the shortest Auto-Lock is 30 s); input keeps
+  the device awake by itself.
+
+To check on a device: Auto-Lock 30 s, `session start --keep-awake`, no input for two minutes; the
+screen should stay on and nothing else should happen (no sound, no volume HUD, no keyboard change).
+Then lock it by hand: it should stay dark.
+
+### 78. Lock state: `getlockstate`, and what not to guess it from
+
+**Not yet observed on our devices**; the shape comes from other projects' notes (agent-iphone's
+code and pymobiledevice3's change history, read only). The CoreDevice service that answers
+`getdisplayinfo` (`com.apple.coredevice.deviceinfo`) also has
+`com.apple.coredevice.feature.getlockstate`, with no input and no action; the output carries
+`passcodeLocked` (or `locked`) as a boolean. On an iOS 27.3 beta it answered with an error
+("Unimplemented getlockstate action").
+
+- `lock::LockProbe` reads `passcodeLocked`, else `locked`. Anything else, an error answer or no
+  answer is **unknown** (`locked: null`), never guessed. In particular not from lockdown's
+  `PasswordProtected`: that says whether a passcode is set, not whether the screen is locked now.
+- After an error answer the probe stops asking on that tunnel.
+- The daemon asks every 2 s on the display poll's tunnel (#27) and reports a value at most 5 s
+  old: `ui` and `session status`/`start` print `locked`.
+- A locked device can leave an accessibility reading unanswered (the old error already guessed
+  "animating or locked"). When `ui` times out, the error now says what the device reported: locked
+  (hand off so the user unlocks it) or unlocked (the screen is probably still moving).
+
+To check on a device: `session status` with the device unlocked, then locked with the side button
+(expect `false`, then `true` within ~2 s), on a release and on a beta build.
+
+### 79. Refs after a turn or a fold point at the wrong places
+
+Follows from #27, #47 and #70: an `@eN` ref is a frame from one reading. After the screen turned
+(rotation, a half turn included, where the size stays the same) or a foldable switched panels, the
+same frame is a different place on the glass, and `tap @eN` tapped whatever is there now. The
+daemon's display poll (#27) notices within about 0.5 s (0.1 s for 3 s after input). The same holds
+for the center of a `pinch @eN` (#76).
+
+`Controller` keeps the display each reading was taken on, and a ref (tap or pinch) is refused when the display
+now differs from it in panel, rotation or size (`Display::moved_from`), with an error that says to
+run `ui` again. A label tap reads fresh and is not affected. Without the daemon (`--no-daemon`),
+only the screen size is saved with the refs, so a half turn isn't caught there.
+
+### 80. Waiting for the screen: two readings that agree
+
+The device says nothing when a screen comes up, so "came up" is two readings in a row with the same
+elements (role, label, value, frame rounded to a point). iphone-cli measured (iOS 27, its
+`src/actions.rs`): a picker that another part of an app put up came about 1.5 s after the tap, so it
+waits up to 2.5 s for the screen to start changing, and up to 5 s after the input for it to hold
+still. `settle` (the `--settle` option of tap, swipe, pinch, button, key and launch) and `wait --changed`
+use the same steps; `wait --text`/`--gone` read until an element's label or value contains (or no
+longer contains) the text. A reading after input already waits for the device's second request
+(#12), so no extra delay comes before the first one. The device lock is held only while each reading
+runs, so the viewer's touches go on during a wait. Not yet timed on our devices: how many readings a
+typical navigation takes this way.

@@ -20,9 +20,10 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use devicesteer_core::{
-    Button, Clipboard, Controller, Edge, Pinch, TypeMethod, Via, DeviceSettings, Display, DisplayPoller, Frame, FrameStream, MediaMode, Motion, RecordSummary,
-    Recorder, Resampler, Session, Setting, TAP_HOLD, Toggle, TouchPhase, Transport,
-    ax::{BuildOptions, Screen},
+    Button, Clipboard, Controller, Edge, Pinch, TypeMethod, Via, DeviceSettings, Display, DisplayPoller, Frame, FrameStream,
+    KeepAwake, LockProbe, LockState, MediaMode, Motion, RecordSummary, Recorder, Resampler, Session, Setting, TAP_HOLD, Toggle,
+    TouchPhase, Transport,
+    ax::{AxTimedOut, BuildOptions, Screen, Signature},
     keyboard,
 };
 use serde::Deserialize;
@@ -83,9 +84,38 @@ const REOPEN_EVERY: Duration = Duration::from_secs(5);
 const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect"];
 /// How long a reading of the VoiceOver switch is trusted before an input reads it again.
 const VOICEOVER_CHECK: Duration = Duration::from_secs(5);
+/// How often the lock state is asked for while the device session is open (PITFALLS #78).
+const LOCK_POLL: Duration = Duration::from_secs(2);
+/// A lock state older than this is not reported: the owner may have locked or unlocked since.
+const LOCK_FRESH: Duration = Duration::from_secs(5);
+/// While keep-awake runs, the device gets a pulse when nothing reached it for this long. The
+/// shortest auto-lock iOS offers is 30 s (PITFALLS #77).
+const KEEP_AWAKE_EVERY: Duration = Duration::from_secs(15);
+/// After an input with `settle`, how long the screen may take to start changing: a picker another
+/// part of an app put up came 1.5 s after the tap (iphone-cli `src/actions.rs`, `CHANGE_WAIT`,
+/// MIT, see THIRD_PARTY_NOTICES.md; PITFALLS #80).
+const SETTLE_CHANGE_WAIT: Duration = Duration::from_millis(2500);
+/// And how long after the input a changed screen may take to hold still (the same source,
+/// `SETTLE_WAIT`).
+const SETTLE_WAIT: Duration = Duration::from_secs(5);
+/// Inputs that take `settle`.
+const SETTLE_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "key", "launch"];
+/// `wait`'s default and longest time.
+const WAIT_DEFAULT: Duration = Duration::from_secs(10);
+const WAIT_MAX: Duration = Duration::from_secs(120);
 /// Added to the result of input sent while VoiceOver is on.
 const VOICEOVER_WARNING: &str = "VoiceOver is on: a tap selects an element and a double tap activates it, so \
     taps and swipes don't do what they would. Turn it off with `settings set voiceover off`";
+
+/// What the display poll also looks after: the lock state and keep-awake (see
+/// [`Daemon::watch_display`]).
+struct Watch {
+    lock: LockProbe,
+    awake: KeepAwake,
+    lock_asked: Option<Instant>,
+    /// When keep-awake last pulsed, or last tried to.
+    pulsed: Option<Instant>,
+}
 
 struct Recording {
     path: PathBuf,
@@ -104,6 +134,28 @@ struct Touch {
     last: Instant,
     /// The pointer's path, played to the device on [`TOUCH_TICK`].
     path: Resampler,
+}
+
+/// What [`Daemon::settle`] saw.
+struct Settled {
+    /// The last reading, as `ui` prints it.
+    reading: Value,
+    /// Whether the screen changed from the reading before (`None`: there was none to compare).
+    changed: Option<bool>,
+    /// Two readings in a row agreed.
+    settled: bool,
+    readings: u32,
+}
+
+impl Settled {
+    fn summary(&self, since: Instant) -> Value {
+        json!({
+            "changed": self.changed,
+            "settled": self.settled,
+            "readings": self.readings,
+            "ms": since.elapsed().as_millis() as u64,
+        })
+    }
 }
 
 /// A task that ends when this is dropped.
@@ -189,6 +241,13 @@ pub struct Daemon {
     announced: StdMutex<Option<(String, Value)>>,
     /// Session messages for the viewer, sent in order by one task.
     to_viewer: mpsc::UnboundedSender<ViewerNote>,
+    /// The lock state as last read, and when (PITFALLS #78).
+    lock: StdMutex<Option<(LockState, Instant)>>,
+    /// When input last went to the device, from any client: keep-awake leaves the device alone
+    /// for [`KEEP_AWAKE_EVERY`] after it.
+    last_input: StdMutex<Instant>,
+    /// What keep-awake is doing, for `session status`.
+    keep_awake: StdMutex<Option<&'static str>>,
 }
 
 /// One message for the viewer: the session (null: none), and for a start, where to say what
@@ -307,6 +366,9 @@ impl Daemon {
             touch_live: AtomicBool::new(false),
             announced: StdMutex::new(None),
             to_viewer,
+            lock: StdMutex::new(None),
+            last_input: StdMutex::new(Instant::now()),
+            keep_awake: StdMutex::new(None),
         })
     }
 
@@ -352,9 +414,15 @@ impl Daemon {
             let session = Session::open(Some(&self.udid)).await?;
             let mode = if self.want_video(dev) { MediaMode::Video } else { MediaMode::InputOnly };
             let poller = DisplayPoller::new(session.adapter().clone(), session.rsd().clone());
+            let watch = Watch {
+                lock: LockProbe::new(session.adapter().clone(), session.rsd().clone()),
+                awake: KeepAwake::new(session.adapter().clone(), session.rsd().clone()),
+                lock_asked: None,
+                pulsed: None,
+            };
             dev.tunnel_lost = Arc::new(AtomicBool::new(false));
             let lost = dev.tunnel_lost.clone();
-            dev.display_watch = Some(TaskGuard(tokio::task::spawn_local(self.clone().watch_display(poller, lost))));
+            dev.display_watch = Some(TaskGuard(tokio::task::spawn_local(self.clone().watch_display(poller, watch, lost))));
             dev.reopen_at = None;
             dev.controller = Some(Controller::new(session, mode));
         }
@@ -371,10 +439,19 @@ impl Daemon {
     /// It is also the first to see the tunnel close (Wi-Fi gone, the cable pulled): it says so in
     /// `lost` and stops, and housekeeping drops the tunnel, so the next command doesn't fail on it
     /// first. It can't drop the tunnel itself: dropping it aborts this task.
-    async fn watch_display(self: Arc<Self>, mut poller: DisplayPoller, lost: Arc<AtomicBool>) {
+    ///
+    /// On the same tunnel and without the device lock it follows the lock state and, while the
+    /// session asks for it, keeps the device awake ([`Self::keep_awake_tick`]).
+    async fn watch_display(self: Arc<Self>, mut poller: DisplayPoller, mut watch: Watch, lost: Arc<AtomicBool>) {
         loop {
             let fast = Instant::now() < *self.fast_poll_until.lock().unwrap();
             tokio::time::sleep(if fast { DISPLAY_POLL_AFTER_INPUT } else { DISPLAY_POLL }).await;
+            if watch.lock_asked.is_none_or(|at| at.elapsed() >= LOCK_POLL) {
+                watch.lock_asked = Some(Instant::now());
+                let state = watch.lock.ask().await;
+                self.lock_seen(state);
+            }
+            self.keep_awake_tick(&mut watch).await;
             match poller.ask().await {
                 Ok(d) => self.display_seen(d).await,
                 Err(e) if is_closed_tunnel(&e) => {
@@ -384,6 +461,79 @@ impl Daemon {
                 }
                 Err(e) => tracing::debug!("display poll: {e:#}"),
             }
+        }
+    }
+
+    fn lock_seen(&self, state: LockState) {
+        let mut cur = self.lock.lock().unwrap();
+        if cur.is_none_or(|(was, _)| was != state) {
+            tracing::info!("lock state: {:?}", state);
+        }
+        *cur = Some((state, Instant::now()));
+    }
+
+    /// The lock state as last read, if it is recent; [`LockState::Unknown`] otherwise.
+    fn lock_state(&self) -> LockState {
+        self.lock.lock().unwrap().filter(|(_, at)| at.elapsed() < LOCK_FRESH).map(|(s, _)| s).unwrap_or_default()
+    }
+
+    /// [`Self::lock_state`], asked of the device when no recent one is known and the tunnel is
+    /// open (`session status` can come before any command opened it).
+    async fn lock_state_now(&self) -> LockState {
+        let known = self.lock_state();
+        if known != LockState::Unknown {
+            return known;
+        }
+        let handles = match self.device.try_lock() {
+            Ok(dev) => dev.controller.as_ref().map(|c| (c.session.adapter().clone(), c.session.rsd().clone())),
+            Err(_) => None,
+        };
+        let Some((adapter, rsd)) = handles else { return LockState::Unknown };
+        let state = LockProbe::new(adapter, rsd).ask().await;
+        self.lock_seen(state);
+        state
+    }
+
+    /// Keeps the device from locking itself while the session asked for it and the agent drives
+    /// (PITFALLS #77): a pulse when nothing reached the device for [`KEEP_AWAKE_EVERY`], and only
+    /// when the device says it is unlocked, so a device the owner locked stays locked and dark.
+    async fn keep_awake_tick(&self, watch: &mut Watch) {
+        if !self.control.lock().unwrap().keep_awake() {
+            if self.keep_awake.lock().unwrap().take().is_some() {
+                tracing::info!("keep-awake stopped");
+                watch.awake.stop();
+                watch.pulsed = None;
+            }
+            return;
+        }
+        let quiet = self.last_input.lock().unwrap().elapsed().min(watch.pulsed.map_or(Duration::MAX, |p| p.elapsed()));
+        if quiet < KEEP_AWAKE_EVERY {
+            self.keep_awake.lock().unwrap().get_or_insert("running");
+            return;
+        }
+        // Asked now, not up to LOCK_POLL ago: the owner may have just pressed the side button.
+        let state = watch.lock.ask().await;
+        watch.lock_asked = Some(Instant::now());
+        self.lock_seen(state);
+        let status = match state {
+            LockState::Unlocked => match watch.awake.pulse().await {
+                Ok(()) => {
+                    tracing::debug!("keep-awake pulse");
+                    "running"
+                }
+                Err(e) => {
+                    tracing::warn!("keep-awake pulse: {e:#}");
+                    "paused: the pulse failed; it is tried again"
+                }
+            },
+            LockState::Locked => "paused: the device is locked",
+            LockState::Unknown => "paused: the device doesn't say whether it is locked",
+        };
+        // Tried again in a while either way, not on every poll.
+        watch.pulsed = Some(Instant::now());
+        let was = self.keep_awake.lock().unwrap().replace(status);
+        if was != Some(status) {
+            tracing::info!("keep-awake: {status}");
         }
     }
 
@@ -924,6 +1074,7 @@ impl Daemon {
         }
         if INPUT_COMMANDS.contains(&req.cmd.as_str()) {
             *self.fast_poll_until.lock().unwrap() = Instant::now() + FAST_POLL_FOR;
+            *self.last_input.lock().unwrap() = Instant::now();
         }
         let mut dev = self.device.lock().await;
         // After the lock: the human may have touched or taken over while this waited for it.
@@ -976,6 +1127,15 @@ impl Daemon {
             bail!("{cmd} needs a point [x, y] or a target (@eN or a label)");
         };
         let c = self.controller(dev).await?;
+        if target.starts_with('@')
+            && c.last_screen.is_some()
+            && let Some(why) = c.refs_outdated()
+        {
+            bail!(
+                "{why} since the `ui` reading that printed {target}, so its refs point at the wrong \
+                 places now. Run `ui` again and use a ref it prints"
+            );
+        }
         if !target.starts_with('@') || c.last_screen.is_none() {
             c.ui(BuildOptions::default(), false).await?;
         }
@@ -1239,10 +1399,16 @@ impl Daemon {
                 let full = a.get("full").and_then(|v| v.as_bool()).unwrap_or(false);
                 let c = self.controller(dev).await?;
                 let began = Instant::now();
-                let screen: Screen = c.ui(opts, full).await?;
+                let screen: Screen = match c.ui(opts, full).await {
+                    Ok(s) => s,
+                    Err(e) if e.chain().any(|c| c.is::<AxTimedOut>()) => return Err(self.explain_ax_timeout(e)),
+                    Err(e) => return Err(e),
+                };
                 let orientation = c.display().await?.orientation();
                 let mut v = serde_json::to_value(&screen)?;
                 v["orientation"] = json!(orientation);
+                // Read on the display poll's tunnel while the reading ran (PITFALLS #78).
+                v["locked"] = json!(self.lock_state());
                 v["ms"] = json!(began.elapsed().as_millis() as u64);
                 Ok(v)
             }
@@ -1398,6 +1564,160 @@ impl Daemon {
         }
     }
 
+    /// A reading that got no dump in time: a locked device can answer nothing, so say what the
+    /// device says about its lock (PITFALLS #78).
+    fn explain_ax_timeout(&self, e: anyhow::Error) -> anyhow::Error {
+        match self.lock_state() {
+            LockState::Locked => anyhow!(
+                "{e:#}. The device says it is locked: hand it to the user to unlock it (`session handoff --reason \
+                 \"unlock the device\"`), then read again"
+            ),
+            LockState::Unlocked => anyhow!("{e:#}. The device says it is unlocked, so the screen is probably still moving"),
+            LockState::Unknown => e,
+        }
+    }
+
+    /// One `ui` reading for `wait` and `settle`, run as `ui` is (session checks, a new tunnel when
+    /// the cached one closed), with the device lock held only while it reads: a wait can take a
+    /// while, and the viewer's touches go on between its readings.
+    async fn read_screen(self: &Arc<Self>, req: &Request, full: bool) -> Result<(Value, Vec<Signature>)> {
+        let ui = Request { cmd: "ui".into(), args: json!({ "full": full }), ..req.clone() };
+        let v = self.device_op(&ui).await?;
+        let screen: Screen = serde_json::from_value(v.clone()).context("reading the screen for a wait")?;
+        Ok((v, screen.signature()))
+    }
+
+    /// The signature of the last reading, if any.
+    async fn last_signature(&self) -> Option<Vec<Signature>> {
+        let dev = self.device.lock().await;
+        dev.controller.as_ref().and_then(|c| c.last_screen.as_ref()).map(Screen::signature)
+    }
+
+    /// Reads the screen until it differs from `before` (for up to `change_wait` after `since`), then
+    /// until two readings in a row agree (up to `settle_wait` after `since`), as a browser waits for
+    /// a page to load: the device says nothing when a screen comes up (PITFALLS #80). Without
+    /// `before`, only the second part. Adapted from iphone-cli `src/actions.rs`
+    /// (`observe_settled`), MIT, see THIRD_PARTY_NOTICES.md.
+    async fn settle(
+        self: &Arc<Self>,
+        req: &Request,
+        before: Option<&[Signature]>,
+        since: Instant,
+        change_wait: Duration,
+        settle_wait: Duration,
+    ) -> Result<Settled> {
+        let full = req.args.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let (mut reading, mut sig) = self.read_screen(req, full).await?;
+        let mut readings = 1;
+        if let Some(before) = before {
+            while sig == before && since.elapsed() < change_wait {
+                (reading, sig) = self.read_screen(req, full).await?;
+                readings += 1;
+            }
+            if sig == before {
+                return Ok(Settled { reading, changed: Some(false), settled: false, readings });
+            }
+        }
+        let mut settled = false;
+        while since.elapsed() < settle_wait {
+            let (next, next_sig) = self.read_screen(req, full).await?;
+            readings += 1;
+            settled = next_sig == sig;
+            (reading, sig) = (next, next_sig);
+            if settled {
+                break;
+            }
+        }
+        Ok(Settled { reading, changed: before.map(|_| true), settled, readings })
+    }
+
+    /// An input with `settle`: sends it, then waits for the screen to change and hold still, and
+    /// adds that reading (`ui`) to the result. The input's result stands even when the reading
+    /// fails: it was sent.
+    async fn input_then_settle(self: &Arc<Self>, req: &Request) -> Result<Value> {
+        let since = Instant::now();
+        let mut r = self.device_op(req).await?;
+        // Taken after the input, which reads nothing but a tap by label: that one reads the screen
+        // right before tapping, a better "before" than the agent's last `ui`.
+        let before = self.last_signature().await;
+        match self.settle(req, before.as_deref(), since, SETTLE_CHANGE_WAIT, SETTLE_WAIT).await {
+            Ok(s) => {
+                r["settle"] = s.summary(since);
+                r["ui"] = s.reading;
+            }
+            Err(e) => r["settle"] = json!({ "error": format!("{e:#}"), "next": "run `ui` to read the screen" }),
+        }
+        Ok(r)
+    }
+
+    /// `wait`: reads the screen until a condition holds or `timeout` (seconds) passes. `text`: an
+    /// element whose label or value contains it is on screen; `gone`: none is; `changed`: the
+    /// screen differs from the last reading, then holds still; otherwise (`settled`) two readings
+    /// in a row agree. The result is the last reading, as `ui` prints it (its refs are the ones
+    /// `tap` takes), with `wait` saying how it went.
+    async fn wait_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
+        let a = &req.args;
+        let timeout = match a.get("timeout").and_then(Value::as_f64) {
+            Some(t) if t.is_finite() && t > 0.0 => Duration::from_secs_f64(t).min(WAIT_MAX),
+            Some(_) => bail!("wait's timeout is a number of seconds above 0"),
+            None => WAIT_DEFAULT,
+        };
+        let full = a.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let text = |k: &str| a.get(k).and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let began = Instant::now();
+        let secs = timeout.as_secs_f64();
+        if let Some((wanted, appear)) = text("text").map(|t| (t, true)).or_else(|| text("gone").map(|t| (t, false))) {
+            let mut readings = 0;
+            loop {
+                let (mut v, _) = self.read_screen(req, full).await?;
+                readings += 1;
+                let screen: Screen = serde_json::from_value(v.clone())?;
+                let hits: Vec<&str> = screen.with_text(wanted).iter().map(|e| e.reference.as_str()).collect();
+                if hits.is_empty() != appear {
+                    v["wait"] = json!({
+                        "until": if appear { "text" } else { "gone" },
+                        "met": true,
+                        "matched": hits,
+                        "readings": readings,
+                        "ms": began.elapsed().as_millis() as u64,
+                    });
+                    return Ok(v);
+                }
+                if began.elapsed() >= timeout {
+                    if appear {
+                        bail!("no element with \"{wanted}\" in its label or value appeared within {secs} s ({readings} readings). Run `ui` to see what is on screen");
+                    }
+                    bail!("\"{wanted}\" was still on screen after {secs} s ({} elements, {readings} readings). Run `ui` to see what is on screen", hits.len());
+                }
+                // A reading takes over a second by itself; this only spaces out quick ones.
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+        let changed = a.get("changed").and_then(Value::as_bool).unwrap_or(false);
+        let before = if changed {
+            match self.last_signature().await {
+                Some(s) => Some(s),
+                // Nothing read yet: the screen as it is now is what it must change from.
+                None => Some(self.read_screen(req, full).await?.1),
+            }
+        } else {
+            None
+        };
+        let s = self.settle(req, before.as_deref(), began, timeout, timeout).await?;
+        if s.changed == Some(false) {
+            bail!("the screen did not change within {secs} s ({} readings) from the last `ui` reading. Run `ui` to see what is on screen", s.readings);
+        }
+        if !s.settled {
+            bail!("the screen kept changing for {secs} s ({} readings). Run `ui` to see what is on screen, or wait longer with --timeout", s.readings);
+        }
+        let summary = s.summary(began);
+        let mut v = s.reading;
+        v["wait"] = summary;
+        v["wait"]["until"] = json!(if changed { "changed" } else { "settled" });
+        v["wait"]["met"] = json!(true);
+        Ok(v)
+    }
+
     /// Settings as the clients see them (with the location this daemon set), sent to subscribers
     /// as a `settings` event too, so a viewer follows changes the agent makes.
     fn settings_event(&self, dev: &mut Device, s: &DeviceSettings) -> Value {
@@ -1545,7 +1865,7 @@ impl Daemon {
 
     /// `session` with `action`: start (`name`), finish (`force`), handoff (`reason`), resume,
     /// status. The session id comes in the request's `session`.
-    async fn session_cmd(&self, req: &Request) -> Result<Value> {
+    async fn session_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
         let a = &req.args;
         let action = a.get("action").and_then(Value::as_str).unwrap_or("status");
         let id = req.session.as_deref();
@@ -1554,7 +1874,7 @@ impl Daemon {
         let r = {
             let mut c = self.control.lock().unwrap();
             match action {
-                "start" => c.start(&text("name")),
+                "start" => c.start(&text("name"), a.get("keep_awake").and_then(Value::as_bool).unwrap_or(false)),
                 "finish" => c.finish(id, a.get("force").and_then(Value::as_bool).unwrap_or(false)),
                 "handoff" => c.handoff(need_id()?, &text("reason")),
                 "resume" => c.resume(need_id()?),
@@ -1563,6 +1883,22 @@ impl Daemon {
             }
         };
         let mut r = r.map_err(|e| anyhow!(e))?;
+        if action == "start" && self.control.lock().unwrap().keep_awake() {
+            // Keep-awake runs on the open tunnel; open it now rather than at the first command.
+            let mut dev = self.device.lock().await;
+            if let Err(e) = self.controller(&mut dev).await {
+                tracing::warn!("keep-awake: could not open the tunnel yet: {e:#}");
+            }
+        }
+        if matches!(action, "start" | "status") && let Some(o) = r.as_object_mut() {
+            o.insert("locked".into(), json!(self.lock_state_now().await));
+            // On `start` the result is the session itself, whose `keep_awake` says it was asked for.
+            if action == "status"
+                && let Some(k) = *self.keep_awake.lock().unwrap()
+            {
+                o.insert("keep_awake".into(), json!(k));
+            }
+        }
         let mut opened = None;
         if action != "status" {
             if action == "handoff" {
@@ -1723,6 +2059,10 @@ impl Daemon {
                 },
                 "session" => self.session_cmd(&req).await,
                 "screenshot" => self.screenshot(&req).await,
+                "wait" => self.wait_cmd(&req).await,
+                cmd if SETTLE_COMMANDS.contains(&cmd) && req.args.get("settle").and_then(Value::as_bool) == Some(true) => {
+                    self.input_then_settle(&req).await
+                }
                 "shutdown" => {
                     let _ = shutdown.send(()).await;
                     Ok(json!({ "stopping": true }))

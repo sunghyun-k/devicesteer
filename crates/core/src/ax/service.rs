@@ -70,6 +70,27 @@ impl std::fmt::Display for AxUnresponsive {
 
 impl std::error::Error for AxUnresponsive {}
 
+/// No dump came within the reading's time. A locked device can answer nothing (PITFALLS #78), so
+/// the daemon adds what it knows about the lock state.
+#[derive(Debug)]
+pub struct AxTimedOut {
+    pub seconds: u64,
+    /// Payloads that came but weren't understood.
+    pub unparsed: u64,
+}
+
+impl std::fmt::Display for AxTimedOut {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "no accessibility dump within {} s", self.seconds)?;
+        if self.unparsed > 0 {
+            write!(f, " ({} payloads not understood)", self.unparsed)?;
+        }
+        f.write_str(". The screen may be animating or locked; check it with `screenshot` and retry")
+    }
+}
+
+impl std::error::Error for AxTimedOut {}
+
 /// A working service greets a new connection within milliseconds (PITFALLS #25).
 const GREETING_WITHIN: Duration = Duration::from_secs(3);
 
@@ -249,12 +270,7 @@ impl AxClient {
             }
             if now >= deadline {
                 let unparsed = self.conn.state.lock().unwrap().unparsed;
-                bail!(
-                    "no accessibility dump within {} s{}. The screen may be animating or locked; \
-                     check it with `screenshot` and retry",
-                    timeout.as_secs(),
-                    if unparsed > 0 { format!(" ({unparsed} payloads not understood)") } else { String::new() }
-                );
+                return Err(AxTimedOut { seconds: timeout.as_secs(), unparsed }.into());
             }
             if now >= self.asked_at + reask {
                 self.reconnect().await?;

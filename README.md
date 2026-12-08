@@ -110,11 +110,14 @@ devicesteer session start --udid <UDID> "turn on dark mode"   # prints a session
 export DEVICESTEER_SESSION=<id>                 # or --session <id> on each command
 devicesteer screenshot --udid <UDID> -o screen.png
 devicesteer ui         --udid <UDID>            # elements with @eN refs
-devicesteer tap        --udid <UDID> @e3 --label "open Display settings"
-                                                # or a label, or x,y in points
+devicesteer tap        --udid <UDID> @e3 --label "open Display settings" --settle
+                                                # or a label, or x,y in points; --settle adds
+                                                # the screen once it holds still
+devicesteer wait       --udid <UDID> --text "Wi-Fi"   # or --gone, --changed; until it settles
 devicesteer swipe      --udid <UDID> 200,700 200,300
 devicesteer tap        --udid <UDID> @e3 --hold 800 # long press; --count 2, --fingers 2
 devicesteer pinch      --udid <UDID> 200,400 --scale 2   # two fingers; --rotate 90
+                                                # (every gesture takes --settle)
 devicesteer type       --udid <UDID> "hello"    # paste for emoji; key for return, cmd+a, ...
 devicesteer button     --udid <UDID> home
 devicesteer launch     --udid <UDID> com.apple.calculator
@@ -126,7 +129,9 @@ devicesteer session finish  --udid <UDID>
 ```
 
 Output is JSON. Device commands go through a per-device daemon that the first command starts
-(`daemon status`, `daemon stop`). `screenshot` saves an 8-bit PNG; `--raw` keeps the device's
+(`daemon status`, `daemon stop`). `ui` and `session status` say whether the device is `locked`
+(null when it doesn't say), and `session start --keep-awake` keeps it from locking itself while
+the agent drives. `screenshot` saves an 8-bit PNG; `--raw` keeps the device's
 16-bit one. `devicesteer --help` lists every command.
 
 **Agents:** run `devicesteer skill` for the usage guide that matches the binary (sessions, handing

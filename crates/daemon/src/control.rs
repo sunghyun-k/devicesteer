@@ -91,6 +91,9 @@ pub struct AgentSession {
     /// Why the agent handed off (for `delegated_to_user`).
     pub reason: Option<String>,
     pub ended: Option<Ended>,
+    /// The agent asked to keep the device from locking itself while it drives
+    /// (`session start --keep-awake`, PITFALLS #77).
+    pub keep_awake: bool,
     started: Instant,
     /// The agent's last command with this session's id.
     last_command: Instant,
@@ -121,6 +124,7 @@ impl AgentSession {
             "owner": self.owner,
             "reason": self.reason,
             "ended": self.ended,
+            "keep_awake": self.keep_awake,
             "seconds": self.started.elapsed().as_secs(),
             "idle_seconds": self.idle().as_secs(),
             "expires_in_seconds": match self.ended {
@@ -245,8 +249,14 @@ impl ControlState {
         )
     }
 
+    /// Whether keep-awake should run now: the session asked for it and the agent drives. Not
+    /// while the human has the device: they decide when it locks (PITFALLS #77).
+    pub fn keep_awake(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.keep_awake && s.owner == Owner::Agent)
+    }
+
     /// `session start`: a new session for one goal, refused while another one runs.
-    pub fn start(&mut self, name: &str) -> Result<Value, String> {
+    pub fn start(&mut self, name: &str, keep_awake: bool) -> Result<Value, String> {
         self.expire();
         if let Some(s) = &self.session {
             return Err(Self::live_message(s));
@@ -259,6 +269,7 @@ impl ControlState {
             owner: Owner::Agent,
             reason: None,
             ended: None,
+            keep_awake,
             started: now,
             last_command: now,
             owner_since: now,
@@ -481,14 +492,14 @@ mod tests {
     use super::*;
 
     fn started(c: &mut ControlState) -> String {
-        c.start("check the weather").unwrap()["id"].as_str().unwrap().to_string()
+        c.start("check the weather", false).unwrap()["id"].as_str().unwrap().to_string()
     }
 
     #[test]
     fn one_session_per_device() {
         let mut c = ControlState::default();
         let id = started(&mut c);
-        let err = c.start("another goal").unwrap_err();
+        let err = c.start("another goal", false).unwrap_err();
         assert!(err.contains(&id) && err.contains("is using this device"), "{err}");
         // Input without the id is refused while it runs; reads are not.
         assert!(c.check_agent(None, true).unwrap_err().contains("is using this device"));
@@ -499,6 +510,26 @@ mod tests {
         assert_eq!(c.finish(Some(&id), false).unwrap()["ended"], "finished");
         assert!(c.check_agent(Some(&id), true).unwrap_err().contains("has finished"));
         started(&mut c);
+    }
+
+    #[test]
+    fn keep_awake_runs_only_while_the_agent_drives() {
+        let mut c = ControlState::default();
+        started(&mut c);
+        assert!(!c.keep_awake(), "not asked for");
+        c.finish(None, true).unwrap();
+        let id = c.start("read the news", true).unwrap()["id"].as_str().unwrap().to_string();
+        assert!(c.keep_awake());
+        c.handoff(&id, "enter the passcode").unwrap();
+        assert!(!c.keep_awake(), "handed off");
+        c.resume(&id).unwrap();
+        assert!(c.keep_awake());
+        c.apply(ControlAction::TakeOver).unwrap();
+        assert!(!c.keep_awake(), "taken over");
+        c.apply(ControlAction::HandBack).unwrap();
+        assert!(c.keep_awake());
+        c.finish(Some(&id), false).unwrap();
+        assert!(!c.keep_awake(), "finished");
     }
 
     #[test]
@@ -620,9 +651,9 @@ mod tests {
     #[test]
     fn names_are_trimmed_and_bounded() {
         let mut c = ControlState::default();
-        assert!(c.start("   ").is_err());
-        assert!(c.start(&"x".repeat(MAX_NAME + 1)).is_err());
-        assert_eq!(c.start("  find\n the  photo ").unwrap()["name"], "find the photo");
+        assert!(c.start("   ", false).is_err());
+        assert!(c.start(&"x".repeat(MAX_NAME + 1), false).is_err());
+        assert_eq!(c.start("  find\n the  photo ", false).unwrap()["name"], "find the photo");
         assert!(new_id().starts_with('s') && new_id().len() == 7);
     }
 }
