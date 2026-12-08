@@ -10,7 +10,7 @@ mod record;
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use devicesteer_core::{
-    Button, Controller, MediaMode, Motion, Session, Setting,
+    Button, Controller, Edge, MediaMode, Motion, Session, Setting, TAP_HOLD, Via,
     ax::{BuildOptions, Screen},
     list_devices,
 };
@@ -104,6 +104,17 @@ enum Command {
         label: Label,
         /// `x,y`, `@eN`, or a label.
         at: String,
+        /// Hold the finger down this long, in milliseconds (a long press: 600 or more opens
+        /// context menus). At most 10000. Default: a plain tap's 50.
+        #[arg(long)]
+        hold: Option<u64>,
+        /// Tap this many times in quick succession: 2 is a double tap. At most 3.
+        #[arg(long, default_value_t = 1)]
+        count: u32,
+        /// Tap with this many fingers at once (1 to 5), in a row 40 points apart centered on the
+        /// point.
+        #[arg(long, default_value_t = 1)]
+        fingers: usize,
     },
     /// Drag one finger from `x,y` to `x,y` (points).
     Swipe {
@@ -120,6 +131,34 @@ enum Command {
         /// (a scroll step). Without it the content keeps coasting.
         #[arg(long)]
         place: bool,
+        /// Send it as a system swipe in from this screen edge (top, left, bottom, right): home,
+        /// Control Center, Notification Center, back. Experimental: if the device takes no edge
+        /// gesture, it goes as a plain swipe and the result says `"via": "touchscreen"`.
+        #[arg(long, conflicts_with = "place")]
+        edge: Option<String>,
+    },
+    /// Two fingers around a point (`x,y`, `@eN` or a label): pinch to zoom (`--scale`) and turn
+    /// (`--rotate`). The fingers go down side by side and lift at rest, so the content stays.
+    Pinch {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        label: Label,
+        /// The center: `x,y`, `@eN`, or a label.
+        at: String,
+        /// How far apart the fingers end, as a multiple of where they start: above 1 zooms in,
+        /// below 1 zooms out (0.1 to 10).
+        #[arg(long, default_value_t = 1.0)]
+        scale: f64,
+        /// How far the fingers turn, in degrees, clockwise (negative: counter-clockwise).
+        #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
+        rotate: f64,
+        /// How far apart the fingers start, in points. Default: 100, or 200 when zooming out.
+        #[arg(long)]
+        distance: Option<f64>,
+        /// How long the fingers move, in milliseconds (100 to 5000).
+        #[arg(long, default_value_t = 500)]
+        duration: u64,
     },
     /// Type text into the focused field: Latin, digits, symbols and Hangul, whatever language the
     /// on-screen keyboard shows. The keys go through a temporary hardware keyboard and the field
@@ -637,18 +676,28 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         Command::Ui { target, all, full } if !target.no_daemon => {
             target.client().await?.request("ui", json!({ "all": all, "full": full })).await?
         }
-        Command::Tap { target, at, label } if !target.no_daemon => {
-            let mut args = match parse_point(&at) {
-                Ok(p) => json!({ "point": [p.0, p.1] }),
-                Err(_) => json!({ "target": at }),
-            };
+        Command::Tap { target, at, label, hold, count, fingers } if !target.no_daemon => {
+            let mut args = target_args(&at);
             args["label"] = json!(label.label);
+            args["hold_ms"] = json!(hold);
+            args["count"] = json!(count);
+            args["fingers"] = json!(fingers);
             target.client().await?.request("tap", args).await?
         }
-        Command::Swipe { target, from, to, duration, place, label } if !target.no_daemon => {
+        Command::Swipe { target, from, to, duration, place, edge, label } if !target.no_daemon => {
             let (from, to) = (parse_point(&from)?, parse_point(&to)?);
-            let args = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration, "place": place, "label": label.label });
+            let edge = edge.as_deref().map(Edge::parse).transpose()?;
+            let args = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration, "place": place, "edge": edge, "label": label.label });
             target.client().await?.request("swipe", args).await?
+        }
+        Command::Pinch { target, at, label, scale, rotate, distance, duration } if !target.no_daemon => {
+            let mut args = target_args(&at);
+            args["label"] = json!(label.label);
+            args["scale"] = json!(scale);
+            args["rotate"] = json!(rotate);
+            args["distance"] = json!(distance);
+            args["duration_ms"] = json!(duration);
+            target.client().await?.request("pinch", args).await?
         }
         Command::Button { target, name, label } if !target.no_daemon => {
             target.client().await?.request("button", json!({ "name": name, "label": label.label })).await?
@@ -740,33 +789,63 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             })
             .await?
         }
-        Command::Tap { target, at, .. } => {
+        Command::Tap { target, at, hold, count, fingers, .. } => {
+            let hold = hold.map_or(TAP_HOLD, Duration::from_millis);
             with_controller(&target, async |c| {
-                let (point, element) = if let Ok(p) = parse_point(&at) {
-                    (p, json!(null))
-                } else if at.starts_with('@') {
-                    let saved = load_refs(&c.session.udid)?;
-                    let e = saved.find(&at).map_err(anyhow::Error::msg)?;
-                    let point = saved.tap_point(e).context("that element has no frame in screen points (widgets have none); tap the point a screenshot shows it at")?;
-                    (point, json!({ "ref": e.reference, "role": e.role, "frame": e.frame }))
-                } else {
-                    let screen = c.ui(BuildOptions::default(), false).await?;
-                    save_refs(&c.session.udid, &screen);
-                    let e = screen.find(&at).map_err(anyhow::Error::msg)?;
-                    let point = screen.tap_point(e).context("that element has no frame in screen points (widgets have none); tap the point a screenshot shows it at")?;
-                    (point, serde_json::to_value(e)?)
-                };
-                let sent = c.tap(point, || {}).await?;
-                Ok(json!({ "tapped": [point.0, point.1], "element": element, "screen": sent.screen, "ms": sent.ms }))
+                let (point, element) = resolve_target(c, &at).await?;
+                let (sent, points) = c.tap_with(point, fingers, hold, count, |_| {}).await?;
+                let mut r = json!({ "tapped": [point.0, point.1], "element": element, "screen": sent.screen, "ms": sent.ms });
+                if hold != TAP_HOLD {
+                    r["hold_ms"] = json!(hold.as_millis() as u64);
+                }
+                if count > 1 {
+                    r["count"] = json!(count);
+                }
+                if points.len() > 1 {
+                    r["fingers"] = json!(points.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>());
+                }
+                Ok(r)
             })
             .await?
         }
-        Command::Swipe { target, from, to, duration, place, .. } => {
+        Command::Swipe { target, from, to, duration, place, edge, .. } => {
             let (from, to) = (parse_point(&from)?, parse_point(&to)?);
             let motion = if place { Motion::Place } else { Motion::Flick };
+            let edge = edge.as_deref().map(Edge::parse).transpose()?;
             with_controller(&target, async |c| {
-                let sent = c.drag(from, to, Duration::from_millis(duration), motion).await?;
-                Ok(json!({ "from": [from.0, from.1], "to": [to.0, to.1], "screen": sent.screen, "ms": sent.ms }))
+                let duration = Duration::from_millis(duration);
+                Ok(match edge {
+                    None => {
+                        let sent = c.drag(from, to, duration, motion).await?;
+                        json!({ "from": [from.0, from.1], "to": [to.0, to.1], "screen": sent.screen, "ms": sent.ms })
+                    }
+                    Some(edge) => {
+                        let (sent, via) = c.edge_swipe(from, to, duration, edge).await?;
+                        let mut r = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "edge": edge, "via": via, "screen": sent.screen, "ms": sent.ms });
+                        if via == Via::Touchscreen {
+                            r["note"] = json!("the device took no edge gesture event, so this went as a plain swipe; check the screen");
+                        }
+                        r
+                    }
+                })
+            })
+            .await?
+        }
+        Command::Pinch { target, at, scale, rotate, distance, duration, .. } => {
+            with_controller(&target, async |c| {
+                let (center, element) = resolve_target(c, &at).await?;
+                let (sent, pinch) = c.pinch(center, scale, rotate, distance, Duration::from_millis(duration), |_| {}).await?;
+                let pair = |t: f64| pinch.at(t).map(|p| [p.0, p.1]);
+                Ok(json!({
+                    "pinched": [center.0, center.1],
+                    "element": element,
+                    "scale": scale,
+                    "rotate": rotate,
+                    "from": pair(0.0),
+                    "to": pair(1.0),
+                    "screen": sent.screen,
+                    "ms": sent.ms,
+                }))
             })
             .await?
         }
@@ -880,6 +959,33 @@ fn load_refs(udid: &str) -> Result<Screen> {
 }
 
 /// `x,y` in points.
+/// A `tap` or `pinch` target for the daemon: `point` for `x,y`, else `target` (`@eN` or a label).
+fn target_args(at: &str) -> serde_json::Value {
+    match parse_point(at) {
+        Ok(p) => json!({ "point": [p.0, p.1] }),
+        Err(_) => json!({ "target": at }),
+    }
+}
+
+/// Where `x,y`, an `@eN` ref saved by the last `ui`, or a label (read now) is, without the daemon.
+/// Returns the point and the element (null for a point).
+async fn resolve_target(c: &mut Controller, at: &str) -> Result<((f64, f64), serde_json::Value)> {
+    if let Ok(p) = parse_point(at) {
+        return Ok((p, json!(null)));
+    }
+    if at.starts_with('@') {
+        let saved = load_refs(&c.session.udid)?;
+        let e = saved.find(at).map_err(anyhow::Error::msg)?;
+        let point = saved.tap_point(e).context("that element has no frame in screen points (widgets have none); use the point a screenshot shows it at")?;
+        return Ok((point, json!({ "ref": e.reference, "role": e.role, "frame": e.frame })));
+    }
+    let screen = c.ui(BuildOptions::default(), false).await?;
+    save_refs(&c.session.udid, &screen);
+    let e = screen.find(at).map_err(anyhow::Error::msg)?;
+    let point = screen.tap_point(e).context("that element has no frame in screen points (widgets have none); use the point a screenshot shows it at")?;
+    Ok((point, serde_json::to_value(e)?))
+}
+
 fn parse_point(s: &str) -> Result<(f64, f64)> {
     let (x, y) = s
         .split_once(',')

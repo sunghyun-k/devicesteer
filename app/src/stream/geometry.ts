@@ -1,7 +1,7 @@
 // Where the screen is in the video picture and how it turns: pure arithmetic, unit-tested
 // (geometry.test.ts).
 
-import type { Rotation } from "../backend/types";
+import type { Point, Rotation } from "../backend/types";
 
 export type Transform = [number, number, number, number, number, number];
 
@@ -49,4 +49,10 @@ export function screenRect(frame: FrameRect, displayPx: [number, number]): [numb
   const x1 = Math.min(pw, v.x + v.width);
   const y1 = Math.min(ph, v.y + v.height);
   return [(x0 - v.x) * kx, (y0 - v.y) * ky, (x1 - x0) * kx, (y1 - y0) * ky];
+}
+
+/** The point between `points` (their mean): where the agent cursor goes for several fingers. */
+export function middle(points: Point[]): Point {
+  const n = points.length || 1;
+  return [points.reduce((a, p) => a + p[0], 0) / n, points.reduce((a, p) => a + p[1], 0) / n];
 }
