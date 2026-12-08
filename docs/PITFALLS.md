@@ -18,13 +18,13 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Connection and tunnel | #3, #4, #16, #50, #55 |
 | Screenshots | #5 |
 | Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65 |
-| Display info | #9, #27, #70 |
+| Display info | #9, #27, #70, #73 |
 | Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71 |
 | Daemon | #14, #23 |
 | Device settings | #24 |
 | Viewer | #15, #18, #23, #26, #27, #29, #33, #34, #57, #64, #69 |
-| Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65 |
-| Keyboard, typing and clipboard | #35, #36, #37, #38, #39, #40, #41, #42 |
+| Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65, #74 |
+| Keyboard, typing and clipboard | #35, #36, #37, #38, #39, #40, #41, #42, #44, #72 |
 | Windows host | #51, #52, #53, #54, #57, #59, #64 |
 
 ## Entries
@@ -1501,3 +1501,64 @@ the app, or the home screen, with no sign of Siri. Unfolded, that process never 
   is still empty, the empty-reading note follows. The grounds are one observation: the tree came
   back at once, the screen didn't change and the process didn't return within a minute. Why Siri
   took the screen's place, and what ending it would cut off while Siri is in use, is not known.
+
+### 72. A rich copy can hold the device's pasteboard for about a minute
+
+**Reported by another project (pymobiledevice3, which is GPL: facts only, no code), not yet seen
+here.** The pasteboard daemon loads a copy's types one by one, and an app can advertise a type it
+can't make: a styled copy in the notes app offers `public.rtf`, which fails only after about 64 s.
+Every other pasteboard request waits behind it, Apple's own `devicectl device pasteboard monitor`
+included. What a `PULL` loads depends on its `dataPolicy`:
+
+- `allResolved` (idevice's `get`, what DeviceSteer used), `matchSource` and `thresholdData` load
+  every type, so they wait out the failing one.
+- `promiseSecondary` sends each item's first type at once and only promises the others;
+  `allPromised` sends none.
+- A `RESOLVE` of one promised type loads every type of every item first: fetching one is as slow
+  as reading them all. The daemon has no request that loads a single type.
+- The service answers one request that wants a reply per connection; a second one aborts it
+  (matches old #14).
+
+Before this, a read on such a copy timed out after the 12 s step limit with "connection stalled",
+so `paste` failed and the daemon dropped a working tunnel, while the pasteboard stayed busy.
+
+What DeviceSteer does (`Session::clipboard`, `ClipboardRead`):
+
+- Every read is `promiseSecondary`. Text or an image in an item's first type is taken as before.
+- The shared clipboard's polling (`clipboard_get` with `resolve: false`) stops there: a copy whose
+  text comes later is "other" and isn't shared.
+- `paste` (to put the clipboard back) and `clipboard get` fetch the text (and for `paste` an
+  image) from a later type with `RESOLVE` on a new connection, allowing 90 s, and only when the
+  first types carry neither. That can still take a minute, but only when the answer needs it.
+- A pasteboard timeout says nothing of "connection" or "tunnel", so the daemon keeps its session.
+- If the device refuses `promiseSecondary` (never seen), the read falls back to `allResolved`.
+
+To check on a device: copy styled text in the notes app, then try `clipboard get`, `paste` and the
+shared clipboard. A paste puts such a copy back as plain text only, as before.
+
+### 73. Without `active`, a foldable's panels can report `backlightState`
+
+**Reported by another project (pymobiledevice3), not yet seen here.** The display info comes from
+the Developer Disk Image's `dtdeviceinfod`. The one in DDI 27A5228h reports neither `active` nor
+`backlightState`; the one in 27B52 reports both, but its first answer after a mount carried
+`backlightState` without `active`. Values reported: `off`, `inactiveOn` (the lit inner panel, with
+the cover `off`). Without either key, choosing by `primary` picks the cover panel, dark while
+unfolded.
+
+`display::parse`: when no sized display has `active` and there is more than one, a panel that
+reports `backlightState` other than `off` is the one in use (and the device is a foldable). Both
+lit, both dark, or neither key: it fails saying the device doesn't tell which panel is in use and
+to retry. A phone with one panel keeps the `primary` choice (#9).
+
+### 74. Remote pairing error codes
+
+**Reported by another project (pymobiledevice3), not yet seen here.** A device refusing a remote
+pairing sends an error TLV (type 7), whose values follow CoreUtils' pair-setup codes rather than
+HomeKit's published table past 3: 1 unknown, 2 authentication (wrong code), 3 backoff, 4 unknown
+peer, 5 no room for another peer, 6 too many attempts (pair-setup turned off), 7 permission,
+8 ownership failure, 9 access, 10 unsupported. A backoff comes with a retry delay TLV (type 8): the
+seconds, little-endian, until the device takes another attempt (8316 in their report).
+
+idevice's responder passes the error on only as text (`device returned pairing error: [N]`) and
+drops the delay. `remote::pairing_failed` names codes 2, 3, 5 and 6 and says what to do; the delay
+needs an idevice change to reach us.

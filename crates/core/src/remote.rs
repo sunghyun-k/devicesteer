@@ -450,7 +450,7 @@ pub(crate) async fn pair(wait: Duration, events: impl Fn(PairEvent) + Send) -> R
         let peer = tokio::time::timeout(wait, host.accept(&mut file, |code| async { events(PairEvent::Code(code)) }))
             .await
             .map_err(|_| anyhow::anyhow!("nobody entered the code on the device within {}s", wait.as_secs()))?
-            .map_err(|e| anyhow::anyhow!("pairing failed: {e:?}. Run `devicesteer setup wifi` again"))?;
+            .map_err(|e| anyhow::anyhow!("{}", pairing_failed(&format!("{e:?}"))))?;
         let about = About { name: Some(peer.name.clone()), product_type: Some(peer.model.clone()), ..About::default() };
         save_in(&store_dir(), &peer.remotepairing_udid, &file, &about)?;
         Ok(peer.remotepairing_udid)
@@ -484,6 +484,33 @@ fn host_model() -> String {
     "Mac17,7".into()
 }
 
+/// The message for a failed pairing, naming the device's pairing error code when it sent one.
+///
+/// idevice passes the device's error on only as text (`device returned pairing error: [N]`), and
+/// drops the `RetryDelay` (seconds until the device takes another attempt) sent with a backoff, so
+/// the wait can't be told. The names are CoreUtils' pair-setup codes as another project reports
+/// them (PITFALLS #74); not yet seen from a device here.
+fn pairing_failed(detail: &str) -> String {
+    const AGAIN: &str = "Run `devicesteer setup wifi` again";
+    let code = detail
+        .split_once("pairing error: [")
+        .and_then(|(_, rest)| rest.split(|c: char| !c.is_ascii_digit()).next())
+        .and_then(|n| n.parse::<u8>().ok());
+    let what = match code {
+        Some(2) => format!("the code typed on the device didn't match. {AGAIN} and type the new code"),
+        Some(3) => "the device asks to wait before another attempt (it backs off after failed ones, and the \
+                     wait can be long). Wait, then run `devicesteer setup wifi` again"
+            .into(),
+        Some(5) => "the device can't take another paired computer. Remove one it no longer needs, then run \
+                     `devicesteer setup wifi` again"
+            .into(),
+        Some(6) => format!("the device stopped taking pairing attempts after too many. Try later. {AGAIN}"),
+        Some(n) => format!("the device refused (pairing error {n}). {AGAIN}"),
+        None => format!("{detail}. {AGAIN}"),
+    };
+    format!("pairing failed: {what}")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -491,6 +518,17 @@ mod tests {
 
     fn txt(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
+    }
+
+    #[test]
+    fn pairing_errors_name_the_device_code() {
+        let e = |n: &str| pairing_failed(&format!("UnexpectedResponse(\"device returned pairing error: [{n}]\")"));
+        assert!(e("2").contains("code typed on the device didn't match"));
+        assert!(e("3").contains("wait before another attempt"));
+        assert!(e("6").contains("too many"));
+        assert!(e("9").contains("pairing error 9"));
+        let other = pairing_failed("SrpAuthFailed");
+        assert_eq!(other, "pairing failed: SrpAuthFailed. Run `devicesteer setup wifi` again");
     }
 
     #[test]

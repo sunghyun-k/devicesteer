@@ -1100,8 +1100,14 @@ impl Daemon {
             }
             "clipboard_get" => {
                 let pending = dev.clipboard.is_some();
+                // `resolve: false` (the shared clipboard's polling) never waits on a rich copy's
+                // text, which can hold the device's pasteboard for a minute (PITFALLS #72).
+                let read = match a.get("resolve").and_then(Value::as_bool) {
+                    Some(false) => devicesteer_core::ClipboardRead::Quick,
+                    _ => devicesteer_core::ClipboardRead::Text,
+                };
                 let c = self.controller(dev).await?;
-                let mut r = match c.session.clipboard().await? {
+                let mut r = match c.session.clipboard(read).await? {
                     Clipboard::Text(t) => json!({ "kind": "text", "chars": t.chars().count(), "text": t }),
                     other => json!({ "kind": other.kind() }),
                 };

@@ -91,6 +91,9 @@ impl Button {
         let ms = Duration::from_millis;
         match self {
             Self::Home => (0x0C, 0x40, ms(80)),
+            // Well under SpringBoard's long press (reported at about 0.4 s elsewhere, which opens
+            // Siri where the side button is set to): 200 ms has worked here, and a shorter one is
+            // unconfirmed on a device.
             Self::Lock => (0x0C, 0x30, ms(200)),
             Self::VolumeUp => (0x0C, 0xE9, ms(80)),
             Self::VolumeDown => (0x0C, 0xEA, ms(80)),
