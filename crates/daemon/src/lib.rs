@@ -7,6 +7,7 @@
 
 mod client;
 pub mod control;
+mod logs;
 mod server;
 mod transport;
 pub mod viewer;

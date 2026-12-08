@@ -8,9 +8,10 @@ https://github.com/user-attachments/assets/87d2fa16-3cd8-4961-99bb-e5d61fb6d757
 See it on the homepage: [devicesteer.sunghyunkim.com](https://devicesteer.sunghyunkim.com)
 
 An agent reads the screen's accessibility tree, taps (long press, double tap, several fingers),
-swipes, pinches, types, presses buttons, launches
-apps, records the screen and changes the device's settings (appearance, text size, Liquid Glass,
-accessibility switches, VoiceOver, simulated location). The viewer shows the live screen, where you
+swipes, pinches, types, presses buttons, launches apps, turns the device to landscape and back,
+records the screen, reads the log of the app under development (in memory only, filtered to that
+app) and changes the device's settings (appearance, text size, Liquid Glass, accessibility
+switches, VoiceOver, simulated location). The viewer shows the live screen, where you
 watch the agent work and can take over at any moment. No Xcode needed: DeviceSteer talks to the
 device through [idevice](https://github.com/jkcoxson/idevice).
 
@@ -124,6 +125,8 @@ devicesteer launch     --udid <UDID> com.apple.calculator
 devicesteer record start --udid <UDID> -o screen.mp4   # then: record stop
 devicesteer settings set --udid <UDID> appearance dark # or text-size ax1, voiceover off,
                                                 # location set 37.3349 -122.0090, ...
+devicesteer rotate   --udid <UDID> right        # or left; rotate restore undoes it
+devicesteer syslog start --udid <UDID> --app com.example.app  # then: syslog read, syslog stop
 devicesteer session handoff --udid <UDID> --reason "enter the passcode"
 devicesteer session finish  --udid <UDID>
 ```

@@ -25,6 +25,8 @@ use devicesteer_core::{
     TouchPhase, Transport,
     ax::{AxTimedOut, BuildOptions, Screen, Signature},
     keyboard,
+    rotate::{self, Turn},
+    syslog::{AppBundle, Filter, Level, LogStream},
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -32,6 +34,7 @@ use tokio::sync::{Mutex, broadcast, mpsc, oneshot};
 
 use crate::{
     control::{ControlAction, ControlState, Source},
+    logs::{self, Capture},
     transport, viewer,
     wire::{self, Message},
 };
@@ -66,6 +69,8 @@ const DISPLAY_POLL_AFTER_INPUT: Duration = Duration::from_millis(100);
 const FAST_POLL_FOR: Duration = Duration::from_secs(3);
 /// How long agent requests wait for a human's touch to end before input is refused.
 const AGENT_WAITS_FOR_TOUCH: Duration = Duration::from_secs(3);
+/// How long `rotate` waits for the screen to follow the turn.
+const ROTATE_SETTLE: Duration = Duration::from_millis(1500);
 /// The longest `label` an input takes: it is shown next to the touch in the viewer, so it is a
 /// few words, not a sentence.
 const MAX_LABEL: usize = 60;
@@ -81,7 +86,7 @@ const USB_CHECK: Duration = Duration::from_secs(5);
 /// While video is wanted and the tunnel couldn't be reopened, how long until it is tried again.
 const REOPEN_EVERY: Duration = Duration::from_secs(5);
 /// Commands that put input on the device.
-const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect"];
+const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect", "rotate"];
 /// How long a reading of the VoiceOver switch is trusted before an input reads it again.
 const VOICEOVER_CHECK: Duration = Duration::from_secs(5);
 /// How often the lock state is asked for while the device session is open (PITFALLS #78).
@@ -99,7 +104,7 @@ const SETTLE_CHANGE_WAIT: Duration = Duration::from_millis(2500);
 /// `SETTLE_WAIT`).
 const SETTLE_WAIT: Duration = Duration::from_secs(5);
 /// Inputs that take `settle`.
-const SETTLE_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "key", "launch"];
+const SETTLE_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "key", "launch", "rotate"];
 /// `wait`'s default and longest time.
 const WAIT_DEFAULT: Duration = Duration::from_secs(10);
 const WAIT_MAX: Duration = Duration::from_secs(120);
@@ -195,6 +200,11 @@ struct Device {
     /// The clipboard's contents from before a paste the device asked to allow, until
     /// `paste --restore`. Never sent to a client.
     clipboard: Option<Clipboard>,
+    /// Quarter turns clockwise `rotate` made since the daemon started (or the last `rotate
+    /// restore`): what `rotate restore` undoes. The device has no way to say how it was before.
+    turns: i32,
+    /// The running (or ended, not yet stopped) `syslog` capture.
+    log: Option<Capture>,
 }
 
 /// Keys a client holds down on the device.
@@ -1541,6 +1551,36 @@ impl Daemon {
                 self.sync_video(dev).await?;
                 Ok(serde_json::to_value(summary)?)
             }
+            "rotate" => self.rotate(dev, a).await,
+            "rotate_status" => {
+                let quarters = dev.turns.rem_euclid(4);
+                let d = self.controller(dev).await?.display().await?;
+                Ok(json!({
+                    "quarter_turns": quarters,
+                    "restore": if quarters == 0 { "nothing to restore" } else { "`rotate restore` turns it back" },
+                    "orientation": d.orientation(),
+                    "screen": d.size(),
+                }))
+            }
+            "syslog_start" => self.syslog_start(dev, req).await,
+            "syslog_read" => {
+                let capture = dev.log.as_ref().context("no log capture runs; start one with `syslog start`")?;
+                let after = a.get("after").and_then(Value::as_u64).unwrap_or(0);
+                let max = a.get("max").and_then(Value::as_u64).map_or(logs::DEFAULT_READ, |m| (m as usize).clamp(1, logs::MAX_READ));
+                let contains = a.get("contains").and_then(Value::as_str).filter(|s| !s.is_empty());
+                Ok(capture.read(after, contains, max))
+            }
+            "syslog_status" => Ok(match &dev.log {
+                Some(c) => c.report(),
+                None => json!({ "state": "none" }),
+            }),
+            "syslog_stop" => {
+                let capture = dev.log.take().context("no log capture runs")?;
+                capture.end("stopped");
+                let mut r = capture.report();
+                r["note"] = json!("the capture and the entries it kept are gone");
+                Ok(r)
+            }
             "status" => {
                 let media = match dev.controller.as_mut() {
                     Some(c) => c.media_status().await.ok().flatten(),
@@ -1650,6 +1690,61 @@ impl Daemon {
         Ok(r)
     }
 
+    /// `rotate` with `direction` left, right or restore (undo what `rotate` turned).
+    async fn rotate(self: &Arc<Self>, dev: &mut Device, a: &Value) -> Result<Value> {
+        let direction = a.get("direction").and_then(Value::as_str).context("rotate needs a direction: left, right or restore")?;
+        let turns = match direction {
+            "restore" => rotate::undo(dev.turns),
+            d => vec![Turn::parse(d)?],
+        };
+        if turns.is_empty() {
+            dev.turns = 0;
+            return Ok(json!({ "restored": "nothing to restore: `rotate` hasn't turned the device" }));
+        }
+        let before = self.controller(dev).await?.display().await?;
+        let mut last = None;
+        for turn in turns {
+            last = Some(self.controller(dev).await?.session.rotate(turn).await?);
+            dev.turns += turn.quarters();
+        }
+        dev.last_input = Some(Instant::now());
+        // The screen turns with an animation, and only when the app in front rotates: wait a
+        // little for the display to say so, not for long (PITFALLS #82).
+        let mut d = before.clone();
+        let began = Instant::now();
+        while began.elapsed() < ROTATE_SETTLE {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            d = self.controller(dev).await?.refresh_display().await?;
+            if d.rotation != before.rotation || !d.same_panel(&before) {
+                break;
+            }
+        }
+        self.note_display(&d);
+        if !before.same_panel(&d) {
+            self.follow_panel(dev).await;
+        }
+        let mut r = serde_json::to_value(last.expect("one turn at least"))?;
+        r["turned"] = json!(direction);
+        r["quarter_turns"] = json!(dev.turns.rem_euclid(4));
+        r["orientation"] = json!(d.orientation());
+        r["screen"] = json!(d.size());
+        // A turned screen makes every `@eN` from earlier readings point elsewhere; `tap @eN` refuses
+        // them on its own (PITFALLS #79), so the note only says to read again (or `--settle` did).
+        let settle = a.get("settle").and_then(Value::as_bool) == Some(true);
+        r["note"] = json!(match (d.rotation == before.rotation, settle) {
+            (true, _) => {
+                "the screen didn't turn yet: the app in front may not rotate (the home screen of most iPhones \
+                 stays portrait), or it is still turning. Read the screen (`ui`, or `wait`) before the next input"
+            }
+            (false, true) => "the screen turned: refs from before the turn are refused; use the refs of the `ui` reading below",
+            (false, false) => "the screen turned: refs from before the turn are refused; run `ui` (or `wait`) before the next input",
+        });
+        if dev.turns.rem_euclid(4) == 0 {
+            dev.turns = 0;
+        }
+        Ok(r)
+    }
+
     /// `wait`: reads the screen until a condition holds or `timeout` (seconds) passes. `text`: an
     /// element whose label or value contains it is on screen; `gone`: none is; `changed`: the
     /// screen differs from the last reading, then holds still; otherwise (`settled`) two readings
@@ -1718,6 +1813,50 @@ impl Daemon {
         Ok(v)
     }
 
+    /// `syslog start`: a capture of the given processes' and apps' log entries.
+    async fn syslog_start(self: &Arc<Self>, dev: &mut Device, req: &Request) -> Result<Value> {
+        let a = &req.args;
+        if let Some(c) = &dev.log {
+            if c.is_running() {
+                bail!("a log capture already runs; read it with `syslog read`, or end it with `syslog stop` first");
+            }
+            bail!("an ended log capture is still kept for `syslog read`; end it with `syslog stop` first");
+        }
+        let names = |k: &str| -> Vec<String> {
+            a.get(k).and_then(Value::as_array).map(|l| l.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()).unwrap_or_default()
+        };
+        let pid = match a.get("pid").and_then(Value::as_u64) {
+            Some(p) => Some(u32::try_from(p).context("--pid is out of range")?),
+            None => None,
+        };
+        let min_level = a.get("level").and_then(Value::as_str).map(Level::parse).transpose()?;
+        let mut filter = Filter { processes: names("process"), apps: Vec::new(), pid, min_level };
+        let app_ids = names("app");
+        // Checked before anything is opened (the bundle ids stand in for the apps they name).
+        Filter { apps: vec![], processes: [filter.processes.clone(), app_ids.clone()].concat(), ..filter.clone() }.check()?;
+        let c = self.controller(dev).await?;
+        if !app_ids.is_empty() {
+            let installed = c.session.installed_apps().await?;
+            for id in app_ids {
+                let (path, _, _) = installed
+                    .iter()
+                    .find(|(_, _, bundle)| *bundle == id)
+                    .with_context(|| format!("no installed app has the bundle id {id}; check it, or use --process with its executable's name"))?;
+                filter.apps.push(AppBundle::new(&id, path).with_context(|| format!("the device gave no path for {id}; use --process"))?);
+            }
+        }
+        let stream = LogStream::open(&mut c.session, pid).await?;
+        let session = self.control.lock().unwrap().session().map(|s| s.id.clone()).filter(|id| req.session.as_deref() == Some(id.as_str()));
+        let capture = Capture::start(stream, filter, session.clone());
+        let mut r = capture.report();
+        r["note"] = json!(match session {
+            Some(_) => "kept in memory only, until `syslog stop` or the end of this session",
+            None => "kept in memory only, until `syslog stop` or the daemon exits",
+        });
+        dev.log = Some(capture);
+        Ok(r)
+    }
+
     /// Settings as the clients see them (with the location this daemon set), sent to subscribers
     /// as a `settings` event too, so a viewer follows changes the agent makes.
     fn settings_event(&self, dev: &mut Device, s: &DeviceSettings) -> Value {
@@ -1761,6 +1900,17 @@ impl Daemon {
         result
     }
 
+    /// Drops a log capture whose agent session ended: what it kept may be private, and nobody
+    /// reads it any more.
+    fn end_log_with_session(&self, dev: &mut Device) {
+        let Some(id) = dev.log.as_ref().and_then(|c| c.session.clone()) else { return };
+        let live = self.control.lock().unwrap().session().is_some_and(|s| s.id == id);
+        if !live {
+            tracing::info!("the log capture's session {id} ended; dropping the capture");
+            dev.log = None;
+        }
+    }
+
     /// Periodic work: session expiry, stale video, idle media and idle exit.
     async fn housekeeping(self: Arc<Self>, shutdown: mpsc::Sender<()>) {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -1772,6 +1922,7 @@ impl Daemon {
                 self.emit_control();
             }
             if let Ok(mut dev) = self.device.try_lock() {
+                self.end_log_with_session(&mut dev);
                 self.lift_touch(&mut dev, |t| t.last.elapsed() > TOUCH_TIMEOUT, "no step for 2 s").await;
                 self.release_keys(&mut dev, HeldKeys::stale, "no key step").await;
             }
@@ -1897,6 +2048,20 @@ impl Daemon {
                 && let Some(k) = *self.keep_awake.lock().unwrap()
             {
                 o.insert("keep_awake".into(), json!(k));
+            }
+        }
+        if matches!(action, "finish") {
+            let mut dev = self.device.lock().await;
+            let mut notes = Vec::new();
+            if dev.turns.rem_euclid(4) != 0 {
+                notes.push("the device is still turned by `rotate`: run `devicesteer rotate restore`");
+            }
+            if dev.log.as_ref().is_some_and(|c| c.session.is_some()) {
+                notes.push("the log capture ended with the session");
+            }
+            self.end_log_with_session(&mut dev);
+            if !notes.is_empty() && let Some(o) = r.as_object_mut() {
+                o.insert("note".into(), json!(notes.join("; ")));
             }
         }
         let mut opened = None;
@@ -2102,6 +2267,7 @@ impl Daemon {
             let _ = rec.stop.send(());
             let _ = rec.done.await;
         }
+        dev.log = None;
         dev.frames = None;
         dev.display_watch = None;
         if let Some(mut c) = dev.controller.take() {

@@ -203,7 +203,7 @@ devicesteer wait --changed                          # until it differs from the 
 devicesteer wait                                    # until two readings in a row agree
 ```
 
-- `--settle` (tap, swipe, pinch, button, key, launch; with `--hold`, `--count`, `--fingers` and
+- `--settle` (tap, swipe, pinch, button, key, launch, rotate; with `--hold`, `--count`, `--fingers` and
   `--edge` too) waits after the input until the screen has changed
   and holds still, up to about 5 s, and adds that reading to the result as `ui`, with `settle`
   (`changed`, `settled`, `readings`, `ms`). Use it when your next step depends on the new screen:
@@ -239,6 +239,25 @@ never turn points yourself.
   else. Finding the window takes a screenshot, which makes such a reading about 2 s slower (more over
   Wi-Fi) once every 30 s.
 - `devicesteer display` shows the current `rotation` and `orientation` without reading the screen.
+
+### Turn the device
+
+```sh
+devicesteer rotate right        # a quarter turn clockwise, as if the person turned the device
+devicesteer rotate left         # counter-clockwise
+devicesteer rotate restore      # undo the turns rotate made
+devicesteer rotate right --settle  # and read the turned screen (its refs are the ones to use)
+devicesteer rotate              # how far rotate has turned it, and the screen's orientation
+```
+
+- Turn the device only when the task needs it (a landscape layout to check), and **`rotate
+  restore` before you finish**. `session finish` reminds you with a `note` if you didn't.
+- The result has the device's orientation, `rotation_locked`, and whether the screen turned. Only
+  an app that rotates follows; the home screen of most iPhones stays portrait. Either way **read
+  the screen again** before the next input (`ui`, `wait`, or `--settle` on the turn): refs from
+  before a turn are refused.
+- `rotate` remembers only its own turns; if the person turned the device by hand meanwhile,
+  `restore` can't know. Look at `orientation` and tell the user if it isn't as they had it.
 
 ## Input
 
@@ -340,6 +359,32 @@ devicesteer settings set location clear
   value from `settings` first.
 - A simulated location stays until cleared, even after the cable is unplugged. Clear it when done.
 
+## Read an app's log (for its developer)
+
+When the user is developing an app and asks you to check what it logs, capture its entries from
+the device's log:
+
+```sh
+devicesteer syslog start --app com.example.myapp      # or --process <executable name>, --pid <pid>
+devicesteer tap @e4 --label "submit the form"
+devicesteer syslog read                               # entries with seq; note the `cursor`
+devicesteer syslog read --after 57 --contains error   # only what came after, matching text
+devicesteer syslog stop                               # ends it and drops what it kept
+```
+
+- **The device's log holds the user's private data**: every app's messages, notifications,
+  accounts. A capture must name the app or process it keeps (`--app` matches the app and its
+  extensions, `--process` an executable's file name, `--pid` one process); one without is refused.
+  Name only the app you are working on, and only when the user asked.
+- Read only the lines the task needs. **Never paste the log wholesale** into replies, files or
+  commits, and don't quote what isn't the app's own (other processes, personal content).
+- The capture is kept in the daemon's memory only, never on disk: up to 20,000 entries, the oldest
+  dropped first (`dropped` says how many you missed). It ends with `syslog stop`, with your
+  session, or when the daemon exits. One capture per device; `syslog status` shows it.
+- Pass the last result's `cursor` as `--after` to get only newer entries. `--level error` at start
+  keeps errors and faults only. Messages are cut at 500 characters (`message_cut`).
+- A `hint` in the result explains a capture that has kept nothing yet.
+
 ## Record the screen
 
 ```sh
@@ -353,8 +398,9 @@ beyond the task.
 
 ## When you finish
 
-- Restore what you changed: settings, location, a hardware keyboard you connected, text you typed
-  that wasn't the task, the app you left the user in if they care.
+- Restore what you changed: settings, location, a turn (`rotate restore`), a hardware keyboard you
+  connected, text you typed that wasn't the task, the app you left the user in if they care. Stop a
+  log capture you started (`syslog stop`).
 - `devicesteer session finish` as the last command of your reply.
 - Tell the user what you did and anything you left changed.
 
