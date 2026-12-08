@@ -17,9 +17,13 @@
 // there, because the daemon sends the tap as the finger goes down and lifts it `duration_ms`
 // (50 ms) later, well before a glide would arrive (PITFALLS #34). Only agent input moves the
 // cursor: the human's own pointer is visible already, and their touches keep the dot.
+//
+// Several fingers (a multi-finger tap, a pinch) each get their own disc; the cursor goes to the
+// point between them, since it stands for the agent's hand, not one finger.
 
 import type { InputEvent, Point } from "../backend/types";
 import { stats } from "../device/stats";
+import { middle } from "../stream/geometry";
 import s from "./overlay.module.css";
 
 /** How long the end sequence takes. */
@@ -208,6 +212,35 @@ class Indicators {
     window.setTimeout(() => this.releaseDot(d), ms ?? TAP_HOLD_MS);
   }
 
+  /** A tap's discs, one per finger. */
+  private tapDots(e: InputEvent): void {
+    for (const p of e.points) this.tapDot(this.toOverlay(p, e.screen), e.duration_ms);
+  }
+
+  /** A disc that goes down at `from`, follows the finger to `to` over `ms` and lifts there. */
+  private glideDot(from: Point, to: Point, screen: [number, number], ms: number): void {
+    const [a, b] = [this.toOverlay(from, screen), this.toOverlay(to, screen)];
+    const d = this.touchDot(b);
+    d.animate(
+      [
+        { left: `${a[0]}px`, top: `${a[1]}px` },
+        { left: `${b[0]}px`, top: `${b[1]}px` },
+      ],
+      { duration: ms, easing: "ease-in-out" },
+    );
+    window.setTimeout(() => this.releaseDot(d), ms);
+  }
+
+  /** A pinch's two discs, each from where its finger goes down to where it lifts. The path between
+   * may turn; a straight glide is close enough for the person watching. */
+  private pinchDots(e: InputEvent): void {
+    const [a0, b0, a1, b1] = e.points;
+    if (!a0 || !b0 || !a1 || !b1) return;
+    const ms = e.duration_ms ?? 500;
+    this.glideDot(a0, a1, e.screen, ms);
+    this.glideDot(b0, b1, e.screen, ms);
+  }
+
   // ---------- the agent cursor ----------
 
   /** Where the cursor is drawn right now, mid-glide included. */
@@ -320,11 +353,18 @@ class Indicators {
       if (e.label) this.showLabel(e.label, undefined, AGENT_COLOR);
       return;
     }
+    if (e.kind === "tap" || e.kind === "pinch") {
+      // The fingers' middle: for a pinch, between the two as they go down.
+      const fingers = e.kind === "pinch" ? e.points.slice(0, 2) : e.points;
+      const mid = middle(fingers);
+      if (e.label) this.labelCursor(e.label, mid, screen);
+      if (e.kind === "tap") this.tapDots(e);
+      else this.pinchDots(e);
+      void this.moveCursor([mid], screen, GLIDE_MS);
+      return;
+    }
     if (e.label) this.labelCursor(e.label, p, screen);
-    if (e.kind === "tap") {
-      this.tapDot(this.toOverlay(p, screen), e.duration_ms);
-      void this.moveCursor([p], screen, GLIDE_MS);
-    } else if (e.kind === "swipe" && q) {
+    if (e.kind === "swipe" && q) {
       void this.moveCursor([p], screen, GLIDE_MS)
         .then(() => {
           if (this.cursorAt?.p !== p) return;
@@ -369,20 +409,12 @@ class Indicators {
     }
     if (e.kind === "touch") {
       this.onTouch(e);
-    } else if (e.kind === "tap" && e.points[0]) {
-      this.tapDot(this.toOverlay(e.points[0], e.screen), e.duration_ms);
+    } else if (e.kind === "tap") {
+      this.tapDots(e);
     } else if (e.kind === "swipe" && e.points.length === 2) {
-      const [a, b] = [this.toOverlay(e.points[0], e.screen), this.toOverlay(e.points[1], e.screen)];
-      const d = this.touchDot(b);
-      const ms = e.duration_ms ?? 300;
-      d.animate(
-        [
-          { left: `${a[0]}px`, top: `${a[1]}px` },
-          { left: `${b[0]}px`, top: `${b[1]}px` },
-        ],
-        { duration: ms, easing: "ease-in-out" },
-      );
-      window.setTimeout(() => this.releaseDot(d), ms);
+      this.glideDot(e.points[0], e.points[1], e.screen, e.duration_ms ?? 300);
+    } else if (e.kind === "pinch") {
+      this.pinchDots(e);
     }
   }
 

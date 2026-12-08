@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::Result;
+use anyhow::{Result, bail};
 use serde::Serialize;
 
 use crate::{
@@ -15,7 +15,7 @@ use crate::{
     apps::{AppDirectory, ProcName},
     ax::{AxClient, AxUnresponsive, BuildOptions, Dump, Geometry, Rect, Screen},
     display::Display,
-    input::{Button, Input, Motion, TAP_HOLD, TouchPhase},
+    input::{self, Button, Edge, Input, MAX_HOLD, MAX_TAPS, Motion, Pinch, TAP_HOLD, TouchPhase, Via},
     keyboard::Stroke,
     media::{MediaMode, MediaSession, MediaStatus},
 };
@@ -194,6 +194,81 @@ impl Controller {
         let input = self.input.as_mut().expect("opened above");
         input.tap(&display, at, TAP_HOLD, on_contact).await?;
         Ok(Sent { screen: display.size(), ms: began.elapsed().as_millis() as u64 })
+    }
+
+    /// Taps with `fingers` fingers in a row around `at` (see [`input::finger_points`]), held for
+    /// `hold`, `count` times in quick succession (two is a double tap). `on_contact` gets the
+    /// finger points each time they go down. Returns where the fingers went.
+    pub async fn tap_with(
+        &mut self,
+        at: (f64, f64),
+        fingers: usize,
+        hold: Duration,
+        count: u32,
+        mut on_contact: impl FnMut(&[(f64, f64)]),
+    ) -> Result<(Sent, Vec<(f64, f64)>)> {
+        if hold > MAX_HOLD {
+            bail!("a tap holds for at most {} ms", MAX_HOLD.as_millis());
+        }
+        if !(1..=MAX_TAPS).contains(&count) {
+            bail!("a tap repeats 1 to {MAX_TAPS} times");
+        }
+        let screen = self.display().await?.size();
+        let points = input::finger_points(at, fingers, screen)?;
+        let (_, display) = self.ensure_input().await?;
+        let began = std::time::Instant::now();
+        self.input_since_read = true;
+        let input = self.input.as_mut().expect("opened above");
+        input.tap_fingers(&display, &points, hold, count, || on_contact(&points)).await?;
+        Ok((Sent { screen: display.size(), ms: began.elapsed().as_millis() as u64 }, points))
+    }
+
+    /// Two fingers around `center`: `scale` times as far apart when they lift as when they went
+    /// down (above 1 zooms in), the line between them turned by `turn` degrees clockwise, over
+    /// `duration`. `distance` is how far apart they go down, in points; by default 100, or 200
+    /// when pinching in. `on_start` gets the pinch before the fingers go down.
+    pub async fn pinch(
+        &mut self,
+        center: (f64, f64),
+        scale: f64,
+        turn: f64,
+        distance: Option<f64>,
+        duration: Duration,
+        on_start: impl FnOnce(&Pinch),
+    ) -> Result<(Sent, Pinch)> {
+        if !(0.1..=10.0).contains(&scale) {
+            bail!("a pinch scales by 0.1 to 10");
+        }
+        if !(-360.0..=360.0).contains(&turn) {
+            bail!("a pinch turns by -360 to 360 degrees");
+        }
+        if scale == 1.0 && turn == 0.0 {
+            bail!("a pinch needs a scale other than 1 (--scale) or a turn (--rotate)");
+        }
+        if !(Duration::from_millis(100)..=Duration::from_secs(5)).contains(&duration) {
+            bail!("a pinch takes 100 to 5000 ms");
+        }
+        let from = distance.unwrap_or(if scale < 1.0 { 200.0 } else { 100.0 });
+        let screen = self.display().await?.size();
+        let pinch = Pinch::new(center, from, from * scale, turn, screen)?;
+        let (_, display) = self.ensure_input().await?;
+        let began = std::time::Instant::now();
+        self.input_since_read = true;
+        on_start(&pinch);
+        let input = self.input.as_mut().expect("opened above");
+        input.pinch(&display, &pinch, duration).await?;
+        Ok((Sent { screen: display.size(), ms: began.elapsed().as_millis() as u64 }, pinch))
+    }
+
+    /// A system edge swipe (see [`Input::edge_drag`]): says whether it went as an edge gesture or
+    /// fell back to touchscreen reports.
+    pub async fn edge_swipe(&mut self, from: (f64, f64), to: (f64, f64), duration: Duration, edge: Edge) -> Result<(Sent, Via)> {
+        let (_, display) = self.ensure_input().await?;
+        let began = std::time::Instant::now();
+        self.input_since_read = true;
+        let input = self.input.as_mut().expect("opened above");
+        let via = input.edge_drag(&display, from, to, duration, edge).await?;
+        Ok((Sent { screen: display.size(), ms: began.elapsed().as_millis() as u64 }, via))
     }
 
     pub async fn drag(&mut self, from: (f64, f64), to: (f64, f64), duration: Duration, motion: Motion) -> Result<Sent> {

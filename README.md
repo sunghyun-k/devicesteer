@@ -7,7 +7,8 @@ https://github.com/user-attachments/assets/87d2fa16-3cd8-4961-99bb-e5d61fb6d757
 
 See it on the homepage: [devicesteer.sunghyunkim.com](https://devicesteer.sunghyunkim.com)
 
-An agent reads the screen's accessibility tree, taps, swipes, types, presses buttons, launches
+An agent reads the screen's accessibility tree, taps (long press, double tap, several fingers),
+swipes, pinches, types, presses buttons, launches
 apps, records the screen and changes the device's settings (appearance, text size, Liquid Glass,
 accessibility switches, VoiceOver, simulated location). The viewer shows the live screen, where you
 watch the agent work and can take over at any moment. No Xcode needed: DeviceSteer talks to the
@@ -112,6 +113,8 @@ devicesteer ui         --udid <UDID>            # elements with @eN refs
 devicesteer tap        --udid <UDID> @e3 --label "open Display settings"
                                                 # or a label, or x,y in points
 devicesteer swipe      --udid <UDID> 200,700 200,300
+devicesteer tap        --udid <UDID> @e3 --hold 800 # long press; --count 2, --fingers 2
+devicesteer pinch      --udid <UDID> 200,400 --scale 2   # two fingers; --rotate 90
 devicesteer type       --udid <UDID> "hello"    # paste for emoji; key for return, cmd+a, ...
 devicesteer button     --udid <UDID> home
 devicesteer launch     --udid <UDID> com.apple.calculator

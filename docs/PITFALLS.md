@@ -17,7 +17,7 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Screen streams (displayservice) | #1, #2, #7, #11, #13, #27, #28, #65 |
 | Connection and tunnel | #3, #4, #16, #50, #55 |
 | Screenshots | #5 |
-| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65 |
+| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76 |
 | Display info | #9, #27, #70, #73 |
 | Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71 |
 | Daemon | #14, #23 |
@@ -1600,3 +1600,60 @@ So `setup disk-image` (`setup::find_disk_image`, `setup::install_cryptex`):
 **Not yet seen on a device**: the whole install (TSS answer, upload, the mount appearing in
 `CopyDevices`), whether cryptexd is in the RSD list before the image is mounted, whether the image
 stays across a restart (#32 suggests it does), and Wi-Fi timing of the 17 MB upload.
+
+### 76. Long press, double tap, several fingers and edge swipes: what others saw, not yet checked here
+
+**Not observed on our devices yet.** This entry records what other projects report and the
+choices made because of it, so the code that cites it is read as provisional. Replace it with a
+new entry once checked (the "to check" list below).
+
+What others report:
+
+- **Several fingers on `hid.universalhidservice`**: one touchscreen report (id `0x09`) carries up
+  to five contacts. Each contact's state byte is `0xC0 | identity` while touching and the bare
+  identity when lifting, with the same identity from down to lift; every finger still down must be
+  in every report (idevice's `build_multitouch_report`, pymobiledevice3 commit `9f5b8fda` for 2 to
+  5 finger taps and drags). Our one-finger reports are identity 2 (`0xC2` / `0x02`).
+- **Two-finger pinch** (iphone-cli `src/device/pinch.rs`, MIT): plan the path in points, let both
+  fingers rest briefly before they move, end with reports that show them still so the content
+  doesn't keep zooming, and always lift both, also after an error. We follow that technique
+  with our own code (`Input::pinch`); the still reports wobble a pixel as in #17.
+- **Double tap**: agent-iphone puts 80 ms between the release of the first tap and the contact of
+  the second. That is #8's 150 ms rule used the other way: under it, two taps are one double tap.
+- **`IndigoDigitizerEvent` on `hid.indigo`** (pymobiledevice3 commits `68a09fa6`, `f6e963cf`,
+  `bea6f0d0`, 2026-12): feature `com.apple.coredevice.feature.remote.hid.digitizer`, payload
+  `pointOne {x, y}`, optional `pointTwo`, `eventType` 0 start, 1 move, 2 end, `edge` 0 none, 1 top,
+  2 left, 3 bottom, 4 right (a system edge gesture), `target` 0 for the main screen or a display
+  id. Its help says it needs **no media stream** and that x and y are **0..1 shares of the
+  screen**; after the last event it waits 0.1 s before closing, since the device handles the events
+  asynchronously and a quick close lost the last one. idevice's `send_digitizer` doc says "the
+  display's pixel space" instead: the two disagree, and neither says whether the shares follow the
+  interface orientation or the panel's.
+
+What the code does, and why it is cautious:
+
+- `tap --hold`, `--count` and `--fingers`, and `pinch`, use the touchscreen path every touch uses,
+  with the media session running (#7), so the only new part is the multi-contact report. Points of
+  every finger go through `Display::report_point`, which turns them onto an iPad's or a foldable's
+  panel (#58, #70) like a one-finger touch.
+- Only `swipe --edge` uses `IndigoDigitizerEvent`. Coordinates are sent as 0..1 shares of the
+  touchscreen's own space (the report units of `report_point` over 65535: panel orientation), the
+  same space the touchscreen path uses; on a foldable `target` is the display id of the panel in
+  use. The media session still runs for it, so a stream requirement wouldn't break it; dropping
+  the stream for this path waits for a device check.
+- When the indigo connection or the first event fails, the same path goes as touchscreen reports
+  and the result says `"via": "touchscreen"`. An event the device takes without acting on it can't
+  be detected: the skill tells agents to read the screen afterwards.
+
+To check on a device (then write what was seen as a new entry):
+
+1. `tap --hold 800` opens a context menu; `tap --count 2` zooms a photo (and isn't two taps);
+   over Wi-Fi too.
+2. `tap --fingers 2` registers as two fingers (Maps zooms out); 3 fingers.
+3. `pinch --scale 2` and `--scale 0.5` zoom a photo or map without a jump at the start and without
+   coasting after the lift; `--rotate 90` turns a map. On an iPad turned to landscape and on both
+   panels of a foldable.
+4. `swipe --edge bottom` from the bottom edge goes home, `--edge top` from the top right opens
+   Control Center, `--edge left` goes back. Whether the shares are right (and in which
+   orientation), whether it works without a media stream, what iOS versions and disk images offer
+   the digitizer feature, and Wi-Fi timing.

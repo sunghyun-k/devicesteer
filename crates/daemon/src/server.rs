@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use devicesteer_core::{
-    Button, Clipboard, Controller, TypeMethod, DeviceSettings, Display, DisplayPoller, Frame, FrameStream, MediaMode, Motion, RecordSummary,
+    Button, Clipboard, Controller, Edge, Pinch, TypeMethod, Via, DeviceSettings, Display, DisplayPoller, Frame, FrameStream, MediaMode, Motion, RecordSummary,
     Recorder, Resampler, Session, Setting, TAP_HOLD, Toggle, TouchPhase, Transport,
     ax::{BuildOptions, Screen},
     keyboard,
@@ -80,7 +80,7 @@ const USB_CHECK: Duration = Duration::from_secs(5);
 /// While video is wanted and the tunnel couldn't be reopened, how long until it is tried again.
 const REOPEN_EVERY: Duration = Duration::from_secs(5);
 /// Commands that put input on the device.
-const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect"];
+const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect"];
 /// How long a reading of the VoiceOver switch is trusted before an input reads it again.
 const VOICEOVER_CHECK: Duration = Duration::from_secs(5);
 /// Added to the result of input sent while VoiceOver is on.
@@ -600,7 +600,7 @@ impl Daemon {
             return Ok(());
         }
         let new_touch = match req.cmd.as_str() {
-            "tap" | "swipe" => true,
+            "tap" | "swipe" | "pinch" => true,
             "touch" => req.args.get("phase").and_then(Value::as_str) == Some("down"),
             _ => false,
         };
@@ -966,36 +966,90 @@ impl Daemon {
         r
     }
 
+    /// Where a `tap` or `pinch` goes: arg `point` `[x, y]`, or `target`, an `@eN` ref from the last
+    /// reading or a label (read fresh). Returns the point and the element (null for a point).
+    async fn target_point(self: &Arc<Self>, dev: &mut Device, a: &Value, cmd: &str) -> Result<((f64, f64), Value)> {
+        if let Some(p) = a.get("point") {
+            return Ok((point(p)?, Value::Null));
+        }
+        let Some(target) = a.get("target").and_then(|v| v.as_str()) else {
+            bail!("{cmd} needs a point [x, y] or a target (@eN or a label)");
+        };
+        let c = self.controller(dev).await?;
+        if !target.starts_with('@') || c.last_screen.is_none() {
+            c.ui(BuildOptions::default(), false).await?;
+        }
+        let screen = c.last_screen.as_ref().expect("read above");
+        let e = screen.find(target).map_err(|e| anyhow!(e))?;
+        let point = screen.tap_point(e).context("that element has no frame in screen points (widgets have none); use the point a screenshot shows it at")?;
+        Ok((point, serde_json::to_value(e)?))
+    }
+
     async fn device_op_locked(self: &Arc<Self>, dev: &mut Device, req: &Request) -> Result<Value> {
         let a = &req.args;
         match req.cmd.as_str() {
             "tap" => {
-                let at = if let Some(p) = a.get("point") {
-                    (point(p)?, Value::Null)
-                } else if let Some(target) = a.get("target").and_then(|v| v.as_str()) {
-                    let c = self.controller(dev).await?;
-                    if !target.starts_with('@') || c.last_screen.is_none() {
-                        c.ui(BuildOptions::default(), false).await?;
-                    }
-                    let screen = c.last_screen.as_ref().expect("read above");
-                    let e = screen.find(target).map_err(|e| anyhow!(e))?;
-                    let point = screen.tap_point(e).context("that element has no frame in screen points (widgets have none); tap the point a screenshot shows it at")?;
-                    (point, serde_json::to_value(e)?)
-                } else {
-                    bail!("tap needs a point [x, y] or a target (@eN or a label)");
+                let (p, element) = self.target_point(dev, a, "tap").await?;
+                let hold = match a.get("hold_ms").filter(|v| !v.is_null()) {
+                    Some(v) => Duration::from_millis(v.as_u64().context("hold_ms is a whole number of milliseconds")?),
+                    None => TAP_HOLD,
                 };
-                let (p, element) = at;
+                let count = a.get("count").and_then(Value::as_u64).unwrap_or(1).min(u64::from(u32::MAX)) as u32;
+                let fingers = a.get("fingers").and_then(Value::as_u64).unwrap_or(1).min(64) as usize;
                 let sync = self.sync_video(dev).await;
                 let c = self.controller(dev).await?;
                 sync?;
                 let screen = c.display().await?.size();
-                // Sent as the finger goes down, not before opening HID and the gap after the last
-                // touch: the viewer ends its indicator `duration_ms` after it comes, as the finger
-                // lifts.
-                let extra = json!({ "label": label(a)?, "duration_ms": TAP_HOLD.as_millis() as u64 });
-                let sent = c.tap(p, || self.input_event(req.source, "tap", &[p], screen, extra)).await?;
+                // Sent as the fingers go down, each tap, not before opening HID and the gap after
+                // the last touch: the viewer ends its indicator `duration_ms` after it comes, as
+                // the fingers lift.
+                let extra = json!({ "label": label(a)?, "duration_ms": hold.as_millis() as u64 });
+                let (sent, points) = c
+                    .tap_with(p, fingers, hold, count, |points| self.input_event(req.source, "tap", points, screen, extra.clone()))
+                    .await?;
                 dev.last_input = Some(Instant::now());
-                let r = json!({ "tapped": [p.0, p.1], "element": element, "screen": sent.screen, "ms": sent.ms });
+                let mut r = json!({ "tapped": [p.0, p.1], "element": element, "screen": sent.screen, "ms": sent.ms });
+                if hold != TAP_HOLD {
+                    r["hold_ms"] = json!(hold.as_millis() as u64);
+                }
+                if count > 1 {
+                    r["count"] = json!(count);
+                }
+                if points.len() > 1 {
+                    r["fingers"] = json!(points.iter().map(|p| [p.0, p.1]).collect::<Vec<_>>());
+                }
+                Ok(self.warn_voiceover(dev, r).await)
+            }
+            "pinch" => {
+                let (center, element) = self.target_point(dev, a, "pinch").await?;
+                let scale = a.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
+                let turn = a.get("rotate").and_then(Value::as_f64).unwrap_or(0.0);
+                let distance = a.get("distance").and_then(Value::as_f64);
+                let ms = a.get("duration_ms").and_then(Value::as_u64).unwrap_or(500);
+                let sync = self.sync_video(dev).await;
+                let c = self.controller(dev).await?;
+                sync?;
+                let screen = c.display().await?.size();
+                let extra = json!({ "duration_ms": ms, "label": label(a)? });
+                let (sent, pinch) = c
+                    .pinch(center, scale, turn, distance, Duration::from_millis(ms), |p: &Pinch| {
+                        let [a0, b0] = p.at(0.0);
+                        let [a1, b1] = p.at(1.0);
+                        self.input_event(req.source, "pinch", &[a0, b0, a1, b1], screen, extra);
+                    })
+                    .await?;
+                dev.last_input = Some(Instant::now());
+                let pair = |t: f64| pinch.at(t).map(|p| [p.0, p.1]);
+                let r = json!({
+                    "pinched": [center.0, center.1],
+                    "element": element,
+                    "scale": scale,
+                    "rotate": turn,
+                    "from": pair(0.0),
+                    "to": pair(1.0),
+                    "screen": sent.screen,
+                    "ms": sent.ms,
+                });
                 Ok(self.warn_voiceover(dev, r).await)
             }
             "swipe" => {
@@ -1006,12 +1060,30 @@ impl Daemon {
                 let sync = self.sync_video(dev).await;
                 let c = self.controller(dev).await?;
                 sync?;
+                let edge = a.get("edge").filter(|v| !v.is_null()).map(|v| Edge::parse(v.as_str().unwrap_or("?"))).transpose()?;
+                if edge.is_some() && motion == Motion::Place {
+                    bail!("an edge swipe can't --place; leave one of them out");
+                }
                 let screen = c.display().await?.size();
-                self.input_event(req.source, "swipe", &[from, to], screen, json!({ "duration_ms": ms, "label": label(a)? }));
-                let sent = c.drag(from, to, Duration::from_millis(ms), motion).await?;
+                self.input_event(req.source, "swipe", &[from, to], screen, json!({ "duration_ms": ms, "label": label(a)?, "edge": edge }));
+                let duration = Duration::from_millis(ms);
+                let mut r = match edge {
+                    None => {
+                        let sent = c.drag(from, to, duration, motion).await?;
+                        json!({ "from": [from.0, from.1], "to": [to.0, to.1], "screen": sent.screen, "ms": sent.ms })
+                    }
+                    Some(edge) => {
+                        let (sent, via) = c.edge_swipe(from, to, duration, edge).await?;
+                        let mut r = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "edge": edge, "via": via, "screen": sent.screen, "ms": sent.ms });
+                        if via == Via::Touchscreen {
+                            r["note"] = json!("the device took no edge gesture event, so this went as a plain swipe; check the screen");
+                        }
+                        r
+                    }
+                };
                 dev.last_input = Some(Instant::now());
-                let r = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "screen": sent.screen, "ms": sent.ms });
-                Ok(self.warn_voiceover(dev, r).await)
+                r = self.warn_voiceover(dev, r).await;
+                Ok(r)
             }
             "button" => {
                 let b = Button::parse(a.get("name").and_then(|v| v.as_str()).context("button needs a name")?)?;
@@ -1774,7 +1846,7 @@ mod tests {
             assert!(retried_on_new_tunnel(cmd, &none), "{cmd}");
         }
         assert!(!retried_on_new_tunnel("launch", &json!({ "relaunch": true })));
-        for cmd in ["tap", "swipe", "button", "touch", "key", "type", "paste", "keyboard", "record_start", "record_stop"] {
+        for cmd in ["tap", "swipe", "pinch", "button", "touch", "key", "type", "paste", "keyboard", "record_start", "record_stop"] {
             assert!(!retried_on_new_tunnel(cmd, &none), "{cmd}");
         }
     }

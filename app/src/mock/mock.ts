@@ -826,6 +826,31 @@ const mock = {
   swipe(from: Point = [214, 700], to: Point = [214, 260], label: string | null = "Scroll down the list") {
     input("agent", "swipe", [from, to], { label, duration_ms: 400 });
   },
+  /** A double tap with two fingers, as `tap --count 2 --fingers 2` sends it: one event per tap. */
+  twoFingerDoubleTap(x = 214, y = 463, label: string | null = "Zoom out the map") {
+    const fingers: Point[] = [
+      [x - 20, y],
+      [x + 20, y],
+    ];
+    input("agent", "tap", fingers, { label, duration_ms: 50 });
+    window.setTimeout(() => input("agent", "tap", fingers, { label, duration_ms: 50 }), 130);
+  },
+  /** A pinch: both fingers down, then both lifted (`[a0, b0, a1, b1]`). */
+  pinch(center: Point = [214, 463], scale = 2, label: string | null = "Zoom in on the photo") {
+    const [x, y] = center;
+    const [r0, r1] = [50, 50 * scale];
+    input(
+      "agent",
+      "pinch",
+      [
+        [x - r0, y],
+        [x + r0, y],
+        [x - r1, y],
+        [x + r1, y],
+      ],
+      { label, duration_ms: 500 },
+    );
+  },
   button(label = "Go home") {
     input("agent", "button", [], { label });
   },

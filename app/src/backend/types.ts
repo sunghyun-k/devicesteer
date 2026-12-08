@@ -95,11 +95,17 @@ export type Point = [number, number];
 
 export interface InputEvent {
   source: "agent" | "human";
-  kind: "tap" | "swipe" | "button" | "touch";
+  kind: "tap" | "swipe" | "pinch" | "button" | "touch";
+  /** For `tap`: one point per finger (a multi-finger tap has several; a double tap sends one
+   * event per tap). For `swipe`: from, to. For `pinch`: both fingers down, then both lifted
+   * (`[a0, b0, a1, b1]`). */
   points: Point[];
   screen: [number, number];
-  /** For `swipe`: how long it takes; for `tap`: how long the finger stays down from now. */
+  /** For `swipe` and `pinch`: how long it takes; for `tap`: how long the fingers stay down from
+   * now. */
   duration_ms?: number;
+  /** For `swipe`: the screen edge of a system edge swipe. */
+  edge?: "top" | "left" | "bottom" | "right" | null;
   /** For `touch`: one step of a live touch. */
   phase?: "down" | "move" | "up";
   /** For a `touch` up the daemon did itself: why (timeout, disconnect, control change). */

@@ -216,11 +216,29 @@ devicesteer button home --label "go to the home screen"  # home, lock, volume_up
 devicesteer launch com.apple.Preferences
 ```
 
-- **Give every tap, swipe and button a `--label`** of 3 to 6 words saying what it is for. The viewer
+More gestures:
+
+```sh
+devicesteer tap @e7 --hold 800 --label "open the context menu"   # long press, in ms (at most 10000)
+devicesteer tap @e3 --count 2 --label "zoom in on the photo"     # double tap (at most 3)
+devicesteer tap 200,400 --fingers 2 --label "zoom out the map"   # 1 to 5 fingers, 40 points apart
+devicesteer pinch 200,400 --scale 2 --label "zoom in on the map" # two fingers; below 1 zooms out
+devicesteer pinch @e5 --rotate 90 --label "turn the photo"       # degrees, clockwise; negative turns back
+devicesteer swipe 200,873 200,500 --edge bottom --label "go to the home screen"
+```
+
+- **Give every tap, swipe, pinch and button a `--label`** of 3 to 6 words saying what it is for. The viewer
   shows it next to your touch, so the person watching can follow you.
 - A label that matches more than one element is refused with the matching refs; tap one by ref.
 - `swipe --place` slows to a stop before lifting, so content moves by the finger's distance and
   stays there (a scroll step). Without it the content keeps coasting (a flick).
+- `pinch` puts two fingers side by side around the point, `--distance` points apart (default 100,
+  200 when `--scale` is below 1), and moves them over `--duration` ms (default 500). Both fingers
+  must stay on the screen, or it is refused: move the center in or use a smaller scale.
+- `swipe --edge top|left|bottom|right` sends a system swipe in from that edge (home, Control
+  Center, Notification Center, back); start the swipe on that edge. It is new: when the device
+  doesn't take it, it goes as a plain swipe and the result says `"via": "touchscreen"` with a
+  `note`. Either way, read the screen to see what happened.
 - **A result means the input was sent, not that it worked.** It doesn't say what the app did. Read
   the screen (`ui`) to check the outcome before you report it or build on it.
 - An input may wait up to 3 s while the user's finger is on the viewer's screen; if they keep
