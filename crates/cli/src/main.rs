@@ -53,6 +53,25 @@ struct Label {
     label: Option<String>,
 }
 
+/// Wait for the screen after the input.
+#[derive(clap::Args)]
+struct Settle {
+    /// After the input, wait until the screen has changed and holds still (up to about 5 s), and
+    /// add that reading to the result as `ui`, with `settle` saying whether it changed and settled.
+    /// Its refs are the ones the next `tap` takes. Needs the daemon.
+    #[arg(long)]
+    settle: bool,
+}
+
+impl Settle {
+    fn check_daemon(&self, no_daemon: bool) -> Result<()> {
+        if self.settle && no_daemon {
+            anyhow::bail!("--settle needs the daemon; leave out --no-daemon, or run `ui` after the input");
+        }
+        Ok(())
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// List connected devices (usbmuxd, USB and Wi-Fi).
@@ -95,13 +114,40 @@ enum Command {
         #[arg(long)]
         full: bool,
     },
+    /// Read the screen until something happens, then print that reading as `ui` does (its refs
+    /// are the ones `tap` takes): `--text` until an element with that text in its label or value
+    /// is on screen, `--gone` until none is, `--changed` until the screen differs from the last
+    /// `ui` and holds still; with none of these, until two readings in a row agree. Fails after
+    /// --timeout.
+    Wait {
+        #[command(flatten)]
+        target: Target,
+        /// Until an element whose label or value contains this (ignoring case) is on screen.
+        #[arg(long, conflicts_with_all = ["gone", "changed"])]
+        text: Option<String>,
+        /// Until no element's label or value contains this.
+        #[arg(long, conflicts_with = "changed")]
+        gone: Option<String>,
+        /// Until the screen differs from the last `ui` reading, then holds still.
+        #[arg(long)]
+        changed: bool,
+        /// Give up after this many seconds (at most 120).
+        #[arg(long, default_value_t = 10.0)]
+        timeout: f64,
+        /// Read with accessibility identifiers (slower), as `ui --full`.
+        #[arg(long)]
+        full: bool,
+    },
     /// Tap a point (`x,y` in screen points), an element by `@eN` ref from the last `ui`, or an
-    /// element by its label (read fresh; exact match first, then a unique substring).
+    /// element by its label (read fresh; exact match first, then a unique substring). A ref is
+    /// refused once the screen turned or a foldable switched screens since that `ui`.
     Tap {
         #[command(flatten)]
         target: Target,
         #[command(flatten)]
         label: Label,
+        #[command(flatten)]
+        settle: Settle,
         /// `x,y`, `@eN`, or a label.
         at: String,
         /// Hold the finger down this long, in milliseconds (a long press: 600 or more opens
@@ -122,6 +168,8 @@ enum Command {
         target: Target,
         #[command(flatten)]
         label: Label,
+        #[command(flatten)]
+        settle: Settle,
         from: String,
         to: String,
         /// How long the drag takes, in milliseconds.
@@ -159,6 +207,8 @@ enum Command {
         /// How long the fingers move, in milliseconds (100 to 5000).
         #[arg(long, default_value_t = 500)]
         duration: u64,
+        #[command(flatten)]
+        settle: Settle,
     },
     /// Type text into the focused field: Latin, digits, symbols and Hangul, whatever language the
     /// on-screen keyboard shows. The keys go through a temporary hardware keyboard and the field
@@ -232,6 +282,8 @@ enum Command {
         target: Target,
         #[command(flatten)]
         label: Label,
+        #[command(flatten)]
+        settle: Settle,
         name: String,
     },
     /// Launch an app by bundle id, such as com.apple.calculator.
@@ -242,6 +294,8 @@ enum Command {
         /// Kill the running instance first.
         #[arg(long)]
         relaunch: bool,
+        #[command(flatten)]
+        settle: Settle,
     },
     /// Press a hardware button: home, lock, volume_up, volume_down, or eject (with a hardware
     /// keyboard connected, shows or hides the on-screen keyboard).
@@ -250,6 +304,8 @@ enum Command {
         target: Target,
         #[command(flatten)]
         label: Label,
+        #[command(flatten)]
+        settle: Settle,
         name: String,
     },
     /// Record the screen to an MP4 (the device's HEVC stream, not re-encoded).
@@ -388,7 +444,14 @@ enum DaemonAction {
 enum SessionAction {
     /// Start a session for one goal, named after it ("turn on dark mode"). Refused while another
     /// session uses the device.
-    Start { name: String },
+    Start {
+        name: String,
+        /// Keep the device from locking itself while you drive it: a harmless HID press when
+        /// nothing reached it for 15 s, only while the device says it is unlocked, and never while
+        /// the user has it. For long goals with pauses between inputs.
+        #[arg(long)]
+        keep_awake: bool,
+    },
     /// Hand the device to the user, saying what they should do ("enter the passcode"). Input is
     /// refused until they press Done in the viewer or you run `session resume`.
     Handoff {
@@ -404,7 +467,8 @@ enum SessionAction {
         force: bool,
     },
     /// The session's state: owner (agent, delegated_to_user, user, finished), handoff reason,
-    /// time left before it expires. Without --session, the session using the device.
+    /// time left before it expires, whether the device is `locked` (null: it doesn't say). Without
+    /// --session, the session using the device.
     Status,
 }
 
@@ -539,7 +603,7 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         Command::Session { target, action } => {
             let client = target.client().await?;
             let args = match action {
-                SessionAction::Start { name } => json!({ "action": "start", "name": name }),
+                SessionAction::Start { name, keep_awake } => json!({ "action": "start", "name": name, "keep_awake": keep_awake }),
                 SessionAction::Handoff { reason } => json!({ "action": "handoff", "reason": reason }),
                 SessionAction::Resume => json!({ "action": "resume" }),
                 SessionAction::Finish { force } => json!({ "action": "finish", "force": force }),
@@ -551,6 +615,7 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 // What the daemon did about the viewer (notified it, opened it, or why not).
                 let viewer = v.as_object_mut().and_then(|o| o.remove("viewer"));
                 let note = v.as_object_mut().and_then(|o| o.remove("note"));
+                let locked = v.as_object_mut().and_then(|o| o.remove("locked"));
                 v = json!({
                     "session": v.clone(),
                     "next": format!("pass --session {id} with every command of this goal (or export DEVICESTEER_SESSION={id}), and run `devicesteer session finish --session {id}` when the goal is done"),
@@ -560,6 +625,9 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 }
                 if let Some(note) = note {
                     v["note"] = note;
+                }
+                if let Some(locked) = locked {
+                    v["locked"] = locked;
                 }
             }
             v
@@ -676,31 +744,40 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         Command::Ui { target, all, full } if !target.no_daemon => {
             target.client().await?.request("ui", json!({ "all": all, "full": full })).await?
         }
-        Command::Tap { target, at, label, hold, count, fingers } if !target.no_daemon => {
+        Command::Wait { target, text, gone, changed, timeout, full } => {
+            if target.no_daemon {
+                anyhow::bail!("wait needs the daemon; leave out --no-daemon");
+            }
+            let args = json!({ "text": text, "gone": gone, "changed": changed, "timeout": timeout, "full": full });
+            target.client().await?.request("wait", args).await?
+        }
+        Command::Tap { target, at, label, hold, count, fingers, settle } if !target.no_daemon => {
             let mut args = target_args(&at);
             args["label"] = json!(label.label);
             args["hold_ms"] = json!(hold);
             args["count"] = json!(count);
             args["fingers"] = json!(fingers);
+            args["settle"] = json!(settle.settle);
             target.client().await?.request("tap", args).await?
         }
-        Command::Swipe { target, from, to, duration, place, edge, label } if !target.no_daemon => {
+        Command::Swipe { target, from, to, duration, place, edge, label, settle } if !target.no_daemon => {
             let (from, to) = (parse_point(&from)?, parse_point(&to)?);
             let edge = edge.as_deref().map(Edge::parse).transpose()?;
-            let args = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration, "place": place, "edge": edge, "label": label.label });
+            let args = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": duration, "place": place, "edge": edge, "label": label.label, "settle": settle.settle });
             target.client().await?.request("swipe", args).await?
         }
-        Command::Pinch { target, at, label, scale, rotate, distance, duration } if !target.no_daemon => {
+        Command::Pinch { target, at, label, scale, rotate, distance, duration, settle } if !target.no_daemon => {
             let mut args = target_args(&at);
             args["label"] = json!(label.label);
             args["scale"] = json!(scale);
             args["rotate"] = json!(rotate);
             args["distance"] = json!(distance);
             args["duration_ms"] = json!(duration);
+            args["settle"] = json!(settle.settle);
             target.client().await?.request("pinch", args).await?
         }
-        Command::Button { target, name, label } if !target.no_daemon => {
-            target.client().await?.request("button", json!({ "name": name, "label": label.label })).await?
+        Command::Button { target, name, label, settle } if !target.no_daemon => {
+            target.client().await?.request("button", json!({ "name": name, "label": label.label, "settle": settle.settle })).await?
         }
         Command::Type { target, text, label, enter, force, method } => {
             let args = json!({ "text": text, "enter": enter, "force": force, "method": method, "label": label.label });
@@ -738,11 +815,11 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         Command::Keyboard { target, action } => {
             target.client().await?.request(&format!("keyboard_{action}"), json!({})).await?
         }
-        Command::Key { target, name, label } => {
-            target.client().await?.request("key", json!({ "name": name, "label": label.label })).await?
+        Command::Key { target, name, label, settle } => {
+            target.client().await?.request("key", json!({ "name": name, "label": label.label, "settle": settle.settle })).await?
         }
-        Command::Launch { target, bundle_id, relaunch } if !target.no_daemon => {
-            let args = json!({ "bundle_id": bundle_id, "relaunch": relaunch });
+        Command::Launch { target, bundle_id, relaunch, settle } if !target.no_daemon => {
+            let args = json!({ "bundle_id": bundle_id, "relaunch": relaunch, "settle": settle.settle });
             target.client().await?.request("launch", args).await?
         }
         Command::Record { target, action: RecordAction::Start { output } } if !target.no_daemon => {
@@ -789,7 +866,8 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             })
             .await?
         }
-        Command::Tap { target, at, hold, count, fingers, .. } => {
+        Command::Tap { target, at, hold, count, fingers, settle, .. } => {
+            settle.check_daemon(true)?;
             let hold = hold.map_or(TAP_HOLD, Duration::from_millis);
             with_controller(&target, async |c| {
                 let (point, element) = resolve_target(c, &at).await?;
@@ -808,7 +886,8 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             })
             .await?
         }
-        Command::Swipe { target, from, to, duration, place, edge, .. } => {
+        Command::Swipe { target, from, to, duration, place, edge, settle, .. } => {
+            settle.check_daemon(true)?;
             let (from, to) = (parse_point(&from)?, parse_point(&to)?);
             let motion = if place { Motion::Place } else { Motion::Flick };
             let edge = edge.as_deref().map(Edge::parse).transpose()?;
@@ -831,7 +910,8 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             })
             .await?
         }
-        Command::Pinch { target, at, scale, rotate, distance, duration, .. } => {
+        Command::Pinch { target, at, scale, rotate, distance, duration, settle, .. } => {
+            settle.check_daemon(true)?;
             with_controller(&target, async |c| {
                 let (center, element) = resolve_target(c, &at).await?;
                 let (sent, pinch) = c.pinch(center, scale, rotate, distance, Duration::from_millis(duration), |_| {}).await?;
@@ -849,12 +929,14 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             })
             .await?
         }
-        Command::Launch { target, bundle_id, relaunch } => {
+        Command::Launch { target, bundle_id, relaunch, settle } => {
+            settle.check_daemon(true)?;
             let mut session = Session::open(target.udid.as_deref()).await?;
             let pid = session.launch(&bundle_id, relaunch).await?;
             json!({ "udid": session.udid, "launched": bundle_id, "pid": pid })
         }
-        Command::Button { target, name, .. } => {
+        Command::Button { target, name, settle, .. } => {
+            settle.check_daemon(true)?;
             let button = Button::parse(&name)?;
             with_controller(&target, async |c| {
                 c.button(button).await?;
@@ -975,6 +1057,15 @@ async fn resolve_target(c: &mut Controller, at: &str) -> Result<((f64, f64), ser
     }
     if at.starts_with('@') {
         let saved = load_refs(&c.session.udid)?;
+        // Only the size is saved with the refs: a turn or another panel changes it
+        // (PITFALLS #79), except a half turn, which the daemon also catches.
+        let (w, h) = c.display().await?.size();
+        if (saved.width - w).abs() > 0.5 || (saved.height - h).abs() > 0.5 {
+            anyhow::bail!(
+                "the screen turned or changed size since the `ui` reading that printed {at}, so its refs \
+                 point at the wrong places now. Run `ui` again and use a ref it prints"
+            );
+        }
         let e = saved.find(at).map_err(anyhow::Error::msg)?;
         let point = saved.tap_point(e).context("that element has no frame in screen points (widgets have none); use the point a screenshot shows it at")?;
         return Ok((point, json!({ "ref": e.reference, "role": e.role, "frame": e.frame })));

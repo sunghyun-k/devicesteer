@@ -42,6 +42,9 @@ pub struct Controller {
     mode: MediaMode,
     /// The last reading, for `@eN` refs.
     pub last_screen: Option<Screen>,
+    /// The display that reading was taken on: refs from it are refused once the screen turned or
+    /// another panel is in use (PITFALLS #79).
+    last_read_on: Option<Display>,
     /// Input went out since the last reading.
     input_since_read: bool,
     /// Executable path by pid, to name the processes `ui` shows.
@@ -90,6 +93,7 @@ impl Controller {
             ax: None,
             mode,
             last_screen: None,
+            last_read_on: None,
             input_since_read: true,
             processes: HashMap::new(),
             apps: AppDirectory::default(),
@@ -448,7 +452,16 @@ impl Controller {
             });
         }
         self.last_screen = Some(screen.clone());
+        self.last_read_on = Some(display);
         Ok(screen)
+    }
+
+    /// Why the refs of the last reading no longer fit the screen, if they don't: it turned, or a
+    /// foldable switched panels, since that reading (PITFALLS #79). Compares with the display as
+    /// last known; the daemon keeps that up to date.
+    pub fn refs_outdated(&self) -> Option<&'static str> {
+        let (read_on, now) = (self.last_read_on.as_ref()?, self.display.as_ref()?);
+        now.moved_from(read_on)
     }
 
     /// Where each app in compatibility mode is drawn: on a foldable's inner panel, an app made for

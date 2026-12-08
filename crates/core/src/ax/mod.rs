@@ -13,8 +13,8 @@ mod window;
 
 pub(crate) use dump::Dump;
 pub(crate) use overlay::{Cooldown, lone_empty_siri};
-pub use service::{AxClient, AxUnresponsive};
-pub use tree::{AppInfo, BuildOptions, Element, Geometry, Rect, Screen};
+pub use service::{AxClient, AxTimedOut, AxUnresponsive};
+pub use tree::{AppInfo, BuildOptions, Element, Geometry, Rect, Screen, Signature};
 pub(crate) use window::{Image, find as find_window};
 
 
