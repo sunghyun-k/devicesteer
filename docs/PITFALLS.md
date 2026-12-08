@@ -1562,3 +1562,41 @@ seconds, little-endian, until the device takes another attempt (8316 in their re
 idevice's responder passes the error on only as text (`device returned pairing error: [N]`) and
 drops the delay. `remote::pairing_failed` names codes 2, 3, 5 and 6 and says what to do; the delay
 needs an idevice change to reach us.
+
+### 75. A device newer than the disk image matches no personalized identity: the Cryptex1 image instead
+
+Read from the files, not on a device: Xcode 27's iOS DDI (build 27B52, `iOS_DDI/Restore`) has 141
+build identities. All but the last are `Customer iOS Developer PDI` identities, one per
+`ApBoardID`/`ApChipID`, each naming the same `PersonalizedDMG` and `LoadableTrustCache`. **A device
+whose board came out after the image matches none of them**, so `setup disk-image` used to stop
+with "lists no build identity for this device", even with the newest image we know.
+
+The last identity, `iOS Customer Developer Disk Image Cryptex`, has no `ApBoardID` or `ApChipID`
+(only `Cryptex1,ChipID` 0xFF10, `Cryptex1,NonceDomain` 4 and the other `Cryptex1,*` keys) and names
+its own image, trust cache, `.cryptex_info` and `.root_hash`. It is signed by TSS for the device's
+chip instance and cryptex nonce (read from `cryptexd`, `com.apple.security.cryptexd.remote` over
+RSD) and installed through cryptexd, not the image mounter. The DeveloperDiskImage mirror keeps it
+in `PersonalizedImages/Xcode_iOS_DDI_Cryptex`; at the commit we pin, its five files have the same
+bytes as Xcode 27B52's.
+
+Reported by pymobiledevice3 (observations only; its code is GPL and not used here): a device newer
+than the image (its example is a 2026 iPhone the Xcode 27.1 image doesn't list) is set up this way
+(commits `316a63fb`, `fb961a1a`); iOS 26's cryptexd stopped with "asset already present", so the
+path is for iOS 27 and later (`582519b4`), which is all DeviceSteer supports (#65); and a DDI
+cryptex that was installed but not mounted had to be replaced before a new install went through
+(`7c0dfc48`).
+
+So `setup disk-image` (`setup::find_disk_image`, `setup::install_cryptex`):
+
+- keeps the personalized image first, from every source, and takes the Cryptex1 image only when no
+  personalized identity lists the device: the path that was checked on devices stays the default;
+- installs over the tunnel, which works before the disk image (the USB path opens one only for
+  this);
+- never uninstalls a cryptex already there: with one installed but unmounted, it still tries, and a
+  failure tells the user to restart the device (or let Xcode replace it);
+- still decides "mounted" from the image mounter's `CopyDevices` at `/System/Developer` (#31), where
+  Xcode 27's cryptexd-installed image showed, and reads it again for up to 15 s after the install.
+
+**Not yet seen on a device**: the whole install (TSS answer, upload, the mount appearing in
+`CopyDevices`), whether cryptexd is in the RSD list before the image is mounted, whether the image
+stays across a restart (#32 suggests it does), and Wi-Fi timing of the 17 MB upload.

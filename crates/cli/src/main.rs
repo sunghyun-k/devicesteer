@@ -270,7 +270,8 @@ enum Command {
         #[arg(long, global = true, default_value_t = 180)]
         wait: u64,
         /// A folder with a personalized Developer Disk Image (BuildManifest.plist and the files it
-        /// names) to use instead of Xcode's copy or the download. Also `DEVICESTEER_DDI`.
+        /// names, such as Xcode's iOS_DDI/Restore) to use instead of Xcode's copy or the download.
+        /// Also `DEVICESTEER_DDI`.
         #[arg(long, global = true)]
         ddi: Option<PathBuf>,
     },
@@ -322,8 +323,9 @@ enum SetupAction {
     /// Show the Developer Mode switch in Settings > Privacy & Security, then wait (up to --wait)
     /// while the user turns it on, the device restarts and they confirm with the passcode.
     DeveloperMode,
-    /// Mount the personalized Developer Disk Image (Apple signs it for this device). A restart
-    /// can unmount it. No action on the device.
+    /// Mount the personalized Developer Disk Image (Apple signs it for this device). A device
+    /// newer than the image gets its Cryptex1 variant, installed through cryptexd. A restart can
+    /// unmount it. No action on the device.
     DiskImage,
     /// Pair a device over Wi-Fi, without a cable (iOS 27 and later). This computer offers itself
     /// as "DeviceSteer"; the user picks it on the device (Settings > Privacy & Security > Developer
