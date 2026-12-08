@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail};
 use idevice::{
     IdeviceService, RsdService,
-    core_device::{AppServiceClient, GENERAL_PASTEBOARD, PasteboardServiceClient},
+    core_device::{AppServiceClient, DataInclusionPolicy, GENERAL_PASTEBOARD, PasteboardServiceClient, PasteboardSnapshot},
     core_device_proxy::CoreDeviceProxy,
     installation_proxy::InstallationProxyClient,
     heartbeat::HeartbeatClient,
@@ -15,6 +15,7 @@ use idevice::{
 use serde::Serialize;
 
 use crate::{
+    STEP_TIMEOUT,
     devices::{Transport, mux_addr, mux_devices, transport_of},
     display::{Display, DisplayPoller},
     step,
@@ -276,17 +277,43 @@ impl Session {
     }
 
     /// What the device's clipboard holds, as far as it can be put back: text or one image.
-    pub async fn clipboard(&mut self) -> Result<Clipboard> {
+    ///
+    /// Read with `promiseSecondary`, which the device answers at once with each item's first
+    /// type. Asking for every type (`allResolved`, idevice's `get`) makes the pasteboard daemon
+    /// load them all, and a rich copy can hold it for about a minute while every other pasteboard
+    /// request waits (PITFALLS #72). Text or an image that only comes in a later type is fetched
+    /// on its own, and only when `read` asks for it.
+    pub async fn clipboard(&mut self, read: ClipboardRead) -> Result<Clipboard> {
         let mut client: PasteboardServiceClient<_> = self.connect().await?;
-        let snap = step("clipboard read", client.get(GENERAL_PASTEBOARD)).await?;
-        Ok(if let Some(t) = snap.text() {
-            Clipboard::Text(t)
-        } else if let Some((uti, bytes)) = snap.image() {
-            Clipboard::Image { uti: uti.to_string(), bytes }
-        } else if snap.items.is_empty() {
-            Clipboard::Empty
-        } else {
-            Clipboard::Other
+        let pull = client.get_with_policy(GENERAL_PASTEBOARD, DataInclusionPolicy::PromiseSecondary);
+        let snap = match tokio::time::timeout(STEP_TIMEOUT, pull).await {
+            Ok(Ok(snap)) => snap,
+            // Not seen: a device that refuses the policy. The full read is what worked before.
+            Ok(Err(e)) => {
+                tracing::debug!("promiseSecondary clipboard read failed, reading everything: {e:?}");
+                let mut client: PasteboardServiceClient<_> = self.connect().await?;
+                let full = client.get(GENERAL_PASTEBOARD);
+                pasteboard_answer("clipboard read", STEP_TIMEOUT, full).await?
+            }
+            Err(_) => bail!(pasteboard_busy("clipboard read", STEP_TIMEOUT)),
+        };
+        if let Some(c) = Clipboard::inline(&snap) {
+            return Ok(c);
+        }
+        if snap.items.is_empty() {
+            return Ok(Clipboard::Empty);
+        }
+        let Some((item, uti)) = promised(&snap, read) else { return Ok(Clipboard::Other) };
+        // A new connection: the service answers one request that wants a reply per connection
+        // (old PITFALLS #14, PITFALLS #72).
+        let mut client: PasteboardServiceClient<_> = self.connect().await?;
+        let fetch = client.resolve(GENERAL_PASTEBOARD, item as i64, uti);
+        let bytes = pasteboard_answer("clipboard read", RESOLVE_TIMEOUT, fetch).await?;
+        Ok(match bytes {
+            Some(bytes) if TEXT_UTIS.contains(&uti) => String::from_utf8(bytes).map_or(Clipboard::Other, Clipboard::Text),
+            Some(bytes) => Clipboard::Image { uti: uti.to_string(), bytes },
+            // The copy changed since the first read, or the app couldn't make that type.
+            None => Clipboard::Other,
         })
     }
 
@@ -308,6 +335,63 @@ impl Session {
             Clipboard::Empty | Clipboard::Other => self.set_clipboard_text("").await,
         }
     }
+}
+
+/// The text types a clipboard read takes, best first (idevice's `PasteboardSnapshot::text` order).
+const TEXT_UTIS: [&str; 3] = ["public.utf8-plain-text", "public.plain-text", "public.text"];
+/// The image types, best first (idevice's `PasteboardSnapshot::image` order).
+const IMAGE_UTIS: [&str; 3] = ["public.png", "public.jpeg", "public.tiff"];
+const TEXT_OR_IMAGE: [&str; 6] = [TEXT_UTIS[0], TEXT_UTIS[1], TEXT_UTIS[2], IMAGE_UTIS[0], IMAGE_UTIS[1], IMAGE_UTIS[2]];
+
+/// How long a fetch of one promised type may take. The pasteboard daemon loads every type of the
+/// copy before it answers, and an app's type it can't make fails only after about 64 s
+/// (PITFALLS #72): a shorter limit would give up just before the answer.
+const RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+
+/// What a clipboard read may wait for, beyond what the device sends at once (PITFALLS #72).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardRead {
+    /// Only each item's first type: never holds up the pasteboard daemon. A copy whose text or
+    /// image comes later reads as [`Clipboard::Other`]. For polling.
+    Quick,
+    /// Also text that only a later type carries. Can take about a minute on a rich copy.
+    Text,
+    /// Also an image that only a later type carries: what a paste saves to put back.
+    TextOrImage,
+}
+
+/// The first `(item index, type)` among the text types (then, if `read` allows, the image types)
+/// that an item declares but the read didn't carry.
+fn promised(snap: &PasteboardSnapshot, read: ClipboardRead) -> Option<(usize, &'static str)> {
+    let wanted: &[&'static str] = match read {
+        ClipboardRead::Quick => return None,
+        ClipboardRead::Text => &TEXT_UTIS,
+        ClipboardRead::TextOrImage => &TEXT_OR_IMAGE,
+    };
+    wanted.iter().find_map(|uti| snap.items.iter().find(|i| i.types.iter().any(|t| t == uti)).map(|i| (i.index, *uti)))
+}
+
+/// Runs one pasteboard request. A timeout is the pasteboard daemon being busy, not the tunnel:
+/// its message must not say "connection" or "tunnel", or the daemon would drop a working session
+/// (lib.rs `step`).
+async fn pasteboard_answer<T, E: std::fmt::Debug>(
+    what: &str,
+    limit: std::time::Duration,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T> {
+    match tokio::time::timeout(limit, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => bail!("{what} failed (connection error: {e:?})"),
+        Err(_) => bail!(pasteboard_busy(what, limit)),
+    }
+}
+
+fn pasteboard_busy(what: &str, limit: std::time::Duration) -> String {
+    format!(
+        "{what}: the device's pasteboard did not answer within {}s. It can be busy for about a minute \
+         with a rich copy (styled text from some apps); retry in a minute, or copy plain text on the device",
+        limit.as_secs()
+    )
 }
 
 /// A clipboard's contents, kept to put back after a paste. Never printed or logged: it is the
@@ -334,6 +418,15 @@ impl std::fmt::Debug for Clipboard {
 
 impl Clipboard {
     /// What kind of contents it is, for output.
+    /// Text or an image the read carried, text first as before.
+    fn inline(snap: &PasteboardSnapshot) -> Option<Clipboard> {
+        if let Some(t) = snap.text() {
+            Some(Clipboard::Text(t))
+        } else {
+            snap.image().map(|(uti, bytes)| Clipboard::Image { uti: uti.to_string(), bytes })
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Clipboard::Text(_) => "text",
@@ -501,7 +594,34 @@ impl Heartbeat {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use idevice::core_device::{PasteboardEntry, PasteboardItem, PasteboardPayload};
     use idevice::usbmuxd::Connection;
+
+    /// A styled copy as `promiseSecondary` answers it: the first type inline, the rest promised.
+    fn rich_copy(types: &[&str]) -> PasteboardSnapshot {
+        let data = types
+            .iter()
+            .enumerate()
+            .map(|(i, t)| PasteboardEntry {
+                uti: t.to_string(),
+                payload: if i == 0 { PasteboardPayload::Inline(b"{}".to_vec()) } else { PasteboardPayload::Promised { size: Some(9) } },
+            })
+            .collect();
+        let item = PasteboardItem { index: 0, types: types.iter().map(|t| t.to_string()).collect(), data };
+        PasteboardSnapshot { pasteboard_name: None, change_count: Some(1), items: vec![item] }
+    }
+
+    #[test]
+    fn a_promised_text_or_image_is_fetched_only_when_the_read_asks() {
+        let snap = rich_copy(&["public.rtf", "public.png", "public.utf8-plain-text"]);
+        assert!(Clipboard::inline(&snap).is_none());
+        assert_eq!(promised(&snap, ClipboardRead::Quick), None);
+        assert_eq!(promised(&snap, ClipboardRead::Text), Some((0, "public.utf8-plain-text")));
+        assert_eq!(promised(&snap, ClipboardRead::TextOrImage), Some((0, "public.utf8-plain-text")));
+        let picture = rich_copy(&["public.rtf", "public.jpeg"]);
+        assert_eq!(promised(&picture, ClipboardRead::Text), None);
+        assert_eq!(promised(&picture, ClipboardRead::TextOrImage), Some((0, "public.jpeg")));
+    }
 
     fn dev(udid: &str, connection_type: Connection) -> UsbmuxdDevice {
         UsbmuxdDevice { connection_type, udid: udid.into(), device_id: 0 }

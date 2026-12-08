@@ -255,11 +255,14 @@ devicesteer clipboard get --out "$TMPDIR/clip.txt"     # only when the user asks
 - **`paste`** goes through the device clipboard: it saves the user's clipboard first and puts it
   back after. iOS may ask the user to allow the paste (`prompt: true`): **never allow it for
   them.** Hand off; once they answered, run `paste --restore` to give them their clipboard back.
-  Use `paste` only for characters `type` refuses (emoji and other scripts).
+  Use `paste` only for characters `type` refuses (emoji and other scripts). When the user's
+  clipboard holds a styled copy (rich text from some apps), saving it can take about a minute: the
+  device's pasteboard is busy, not the connection. Wait for the answer; don't retry meanwhile.
 - **`clipboard`** reads or replaces the device clipboard without pasting, **only when the user
   asks**: it is theirs. `clipboard set "text"` (or `--file`) replaces it; `clipboard get --out
   FILE` writes its text to FILE and prints only `kind` (text, image, empty, other) and `chars`
-  (plus `paste_pending: true` while it holds a `paste`'s text awaiting `paste --restore`).
+  (plus `paste_pending: true` while it holds a `paste`'s text awaiting `paste --restore`). On a
+  styled copy it can take about a minute, like `paste`.
   Never print or quote what you read.
 - `keyboard connect` attaches a hardware keyboard (the on-screen keyboard hides; `key ctrl+space`
   switches its input source), `keyboard disconnect` removes it, `keyboard status` tells. `type`

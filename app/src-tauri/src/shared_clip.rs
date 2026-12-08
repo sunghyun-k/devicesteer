@@ -128,7 +128,9 @@ impl SharedClipboard {
     }
 
     async fn device_to_mac(&self, client: &Client) {
-        let Ok(mut r) = client.request("clipboard_get", json!({})).await else { return };
+        // Polling never waits for a rich copy's text: that read can hold the device's pasteboard,
+        // and the device lock with it, for a minute (PITFALLS #72). Such a copy isn't shared.
+        let Ok(mut r) = client.request("clipboard_get", json!({ "resolve": false })).await else { return };
         // An agent's paste is waiting for `paste --restore`: the clipboard holds the agent's text,
         // not the owner's copy.
         if r.get("paste_pending").and_then(|v| v.as_bool()) == Some(true) {

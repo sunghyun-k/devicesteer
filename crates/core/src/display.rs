@@ -226,17 +226,35 @@ fn parse(output: &plist::Value) -> Result<Display> {
         .filter(|d| size(d).is_some_and(|(w, h)| w > 0.0 && h > 0.0))
         .collect();
     let marks_active = sized.iter().any(|d| flag(d, "active").is_some());
+    // Without `active`, a foldable's panels can still say which one is lit: reported of the
+    // Developer Disk Image's answer right after it is mounted (PITFALLS #73). A phone with one
+    // panel keeps the `primary` choice whatever it reports.
+    fn backlight(d: &plist::Dictionary) -> Option<&str> {
+        d.get("backlightState").and_then(|v| v.as_string())
+    }
+    let marks_backlight = !marks_active && sized.len() > 1 && sized.iter().any(|d| backlight(d).is_some());
+    let several = sized.len() > 1;
     let candidates: Vec<&plist::Dictionary> = sized
         .into_iter()
         .filter(|d| {
             if marks_active {
                 flag(d, "active") == Some(true)
+            } else if marks_backlight {
+                backlight(d).is_some_and(|b| b != "off")
             } else {
                 flag(d, "primary") != Some(false)
             }
         })
         .collect();
     let [display] = candidates[..] else {
+        if several && !marks_active {
+            bail!(
+                "{} displays are active, expected one: the device doesn't say which of its panels is in use \
+                 (PITFALLS #73). Retry in a moment; if it keeps failing, restart the device and run \
+                 `devicesteer setup` to mount the Developer Disk Image again",
+                candidates.len()
+            );
+        }
         bail!("{} displays are active, expected one", candidates.len());
     };
     let text = |key: &str| {
@@ -261,7 +279,7 @@ fn parse(output: &plist::Value) -> Result<Display> {
             // A foldable's panels keep the `currentOrientation` they had (the inner one `rot90`,
             // the cover `rot0`) through every turn, while the interface turns inside the picture;
             // only the device's orientation follows (PITFALLS #48).
-            if marks_active { device_rotation(output).unwrap_or(panel) } else { panel }
+            if marks_active || marks_backlight { device_rotation(output).unwrap_or(panel) } else { panel }
         },
         // Phones and both panels of a foldable say `rot0`, or nothing on older systems.
         touch_rotation: display
@@ -269,7 +287,7 @@ fn parse(output: &plist::Value) -> Result<Display> {
             .and_then(|v| v.as_string())
             .and_then(|r| Rotation::parse(r).ok())
             .unwrap_or(Rotation::R0),
-        foldable: marks_active,
+        foldable: marks_active || marks_backlight,
     })
 }
 
@@ -530,6 +548,33 @@ mod tests {
         assert_eq!((open.unique_id.as_str(), open.display_id, open.panel), ("inner", Some(2), (669.0, 951.0)));
         assert_eq!((folded.unique_id.as_str(), folded.display_id, folded.panel), ("cover", Some(1), (466.0, 678.0)));
         assert!(!open.same_panel(&folded));
+    }
+
+    /// [`foldable`] with `backlightState` in place of `active`, as reported of a Developer Disk
+    /// Image's first answer after it is mounted (PITFALLS #73).
+    fn foldable_by_backlight(cover: &str, inner: &str) -> plist::Value {
+        let mut out = foldable(false);
+        let displays = out.as_dictionary_mut().unwrap().get_mut("displays").unwrap().as_array_mut().unwrap();
+        for (d, state) in displays.iter_mut().zip([Some(cover), Some(inner), None]) {
+            let d = d.as_dictionary_mut().unwrap();
+            d.remove("active");
+            if let Some(state) = state {
+                d.insert("backlightState".into(), plist::Value::String(state.into()));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn without_active_a_foldable_is_read_by_its_lit_panel() {
+        let open = parse(&foldable_by_backlight("off", "inactiveOn")).unwrap();
+        assert_eq!((open.unique_id.as_str(), open.display_id, open.foldable), ("inner", Some(2), true));
+        let folded = parse(&foldable_by_backlight("on", "off")).unwrap();
+        assert_eq!((folded.unique_id.as_str(), folded.display_id), ("cover", Some(1)));
+        // Both lit (or both dark): no guess.
+        let err = parse(&foldable_by_backlight("on", "on")).unwrap_err().to_string();
+        assert!(err.contains("2 displays are active") && err.contains("Retry"), "{err}");
+        assert!(parse(&foldable_by_backlight("off", "off")).is_err());
     }
 
     #[test]

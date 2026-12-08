@@ -11,7 +11,7 @@ rust-version = "1.88"
 [workspace.dependencies]
 # Pinned to a commit, not crates.io: fixes to the tunnel, usbmuxd, RSD and TSS code landed after
 # 0.1.68 and are not released yet. Move the pin deliberately and re-run the device checks.
-idevice = { git = "https://github.com/jkcoxson/idevice", rev = "c8fff6d7fb2690eaeb591ce510754effa7b1e19b", default-features = false, features = [
+idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a819177fcd51fcfbf92f1087a1", default-features = false, features = [
   # `ring` instead of the default `aws-lc`: no CMake/NASM needed to build on Windows.
   "ring",
   "usbmuxd",

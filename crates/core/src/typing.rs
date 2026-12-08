@@ -840,7 +840,8 @@ impl Controller {
             bail!(NO_FOCUS);
         }
         if backup.is_none() {
-            *backup = Some(self.session.clipboard().await?);
+            // What is put back afterwards: worth waiting for a rich copy's text or image (PITFALLS #72).
+            *backup = Some(self.session.clipboard(crate::ClipboardRead::TextOrImage).await?);
         }
         if let Err(e) = self.put_clipboard_text(text).await {
             self.restore_backup(backup).await?;
@@ -878,7 +879,8 @@ impl Controller {
     pub async fn put_clipboard_text(&mut self, text: &str) -> Result<()> {
         for _ in 0..3 {
             self.session.set_clipboard_text(text).await?;
-            if matches!(self.session.clipboard().await?, crate::Clipboard::Text(t) if t == text) {
+            // Our own copy: its text is the first type, so the quick read carries it.
+            if matches!(self.session.clipboard(crate::ClipboardRead::Quick).await?, crate::Clipboard::Text(t) if t == text) {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
