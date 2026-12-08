@@ -9,7 +9,8 @@
 //! developer_mode    AMFI reveals the switch; the user turns it on, the device restarts, the user
 //!                   confirms after the restart
 //! disk_image        mobile_image_mounter: a personalized DDI, signed for this device by Apple's
-//!                   TSS server, uploaded and mounted
+//!                   TSS server, uploaded and mounted. A device newer than the DDI: its Cryptex1
+//!                   variant, signed the same way and installed through cryptexd (PITFALLS #72)
 //! ```
 
 use std::{
@@ -267,7 +268,8 @@ const MOUNT_PATH: &str = "/System/Developer";
 /// Whether the developer disk image is mounted, from the mounter's list of mounted images.
 ///
 /// Not `LookupImage`: when Xcode 27 mounted the image (through cryptexd, from a MobileAsset) it
-/// answers with no signature although the image is mounted (PITFALLS #31).
+/// answers with no signature although the image is mounted (PITFALLS #31). The list showed that
+/// image, so it is also the check after our own cryptexd install (PITFALLS #72).
 async fn disk_image_mounted(provider: &UsbmuxdProvider) -> Result<bool> {
     let mut mounter = step("image mounter connection", ImageMounter::connect(provider)).await?;
     let list = step("mounted image list", mounter.copy_devices()).await?;
@@ -503,7 +505,8 @@ pub async fn developer_mode(udid: Option<&str>, wait: Option<Duration>, progress
 }
 
 /// Mounts the personalized Developer Disk Image, finding or downloading it first (see
-/// [`find_disk_image`]). `source` names a folder with `BuildManifest.plist` to use instead.
+/// [`find_disk_image`]). `source` names a folder with `BuildManifest.plist` to use instead. When
+/// no identity lists the device, installs the Cryptex1 image through cryptexd instead.
 pub async fn disk_image(udid: Option<&str>, source: Option<&Path>, progress: ProgressFn) -> Result<SetupStatus> {
     let s = SetupStep::DiskImage;
     let before = status(udid).await?.ensure_supported()?;
@@ -535,7 +538,19 @@ pub async fn disk_image(udid: Option<&str>, source: Option<&Path>, progress: Pro
     let id = |k: &str| ids.get(k).and_then(|v| v.as_unsigned_integer());
     let (board, chip) = (id("BoardId").context("no BoardId")?, id("ChipID").context("no ChipID")?);
 
-    let image = find_disk_image(source, board, chip, &progress).await?;
+    let image = match find_disk_image(source, board, chip, &progress).await? {
+        DiskImage::Personalized(f) => f,
+        DiskImage::Cryptex { dir, origin } => {
+            // cryptexd is an RSD service: it needs the tunnel, which works before the disk image.
+            drop(mounter);
+            drop(lockdown);
+            report(&progress, s, false, format!("Using the developer disk image (Cryptex1) from {origin}"));
+            let mut session = crate::Session::open(Some(&udid)).await?;
+            install_cryptex(&mut session, &dir, &progress).await?;
+            drop(session);
+            return status_after_cryptex(&udid, &progress).await;
+        }
+    };
     report(&progress, s, false, format!("Using the developer disk image from {}", image.origin));
     let manifest = std::fs::read(&image.manifest)?;
     let dmg = std::fs::read(&image.image).with_context(|| format!("could not read {}", image.image.display()))?;
@@ -659,7 +674,17 @@ async fn remote_disk_image(udid: &str, source: Option<&Path>, progress: Progress
     let id = |k: &str| ids.get(k).and_then(|v| v.as_unsigned_integer());
     let (board, chip) = (id("BoardId").context("no BoardId")?, id("ChipID").context("no ChipID")?);
 
-    let image = find_disk_image(source, board, chip, &progress).await?;
+    let image = match find_disk_image(source, board, chip, &progress).await? {
+        DiskImage::Personalized(f) => f,
+        DiskImage::Cryptex { dir, origin } => {
+            drop(mounter);
+            drop(lockdown);
+            report(&progress, s, false, format!("Using the developer disk image (Cryptex1) from {origin}"));
+            install_cryptex(&mut session, &dir, &progress).await?;
+            drop(session);
+            return status_after_cryptex(udid, &progress).await;
+        }
+    };
     report(&progress, s, false, format!("Using the developer disk image from {}", image.origin));
     let manifest = std::fs::read(&image.manifest)?;
     let dmg = std::fs::read(&image.image).with_context(|| format!("could not read {}", image.image.display()))?;
@@ -699,6 +724,145 @@ async fn remote_disk_image(udid: &str, source: Option<&Path>, progress: Progress
     remote_status(udid).await
 }
 
+// ---------- the Cryptex1 disk image ----------
+
+/// cryptexd's RemoteXPC service name in the RSD list.
+const CRYPTEXD_SERVICE: &str = "com.apple.security.cryptexd.remote";
+
+/// Installs the Cryptex1 developer disk image in `dir` through cryptexd, over the tunnel: Apple
+/// signs a Cryptex1 ticket for the device's chip instance and cryptex nonce, then cryptexd takes
+/// the image (PITFALLS #72). For a device the PersonalizedDMG identities don't cover.
+///
+/// Never removes a cryptex already on the device: when one is installed but not mounted the
+/// install is tried anyway, and a failure says what to do instead.
+async fn install_cryptex(session: &mut crate::Session, dir: &Path, progress: &ProgressFn) -> Result<()> {
+    use idevice::cryptexd::{Cryptex1Assets, CryptexInstallRequest};
+    let s = SetupStep::DiskImage;
+    if !session.rsd().services.contains_key(CRYPTEXD_SERVICE) {
+        bail!(
+            "no developer disk image lists this device's board, and the device offers no cryptexd to install the \
+             Cryptex1 image instead. Pass --ddi with the Restore folder of an Xcode that supports this device"
+        );
+    }
+    let assets = Cryptex1Assets::load(dir)
+        .await
+        .map_err(|e| anyhow::anyhow!("could not read the Cryptex1 disk image in {} ({e:?}); pass --ddi with another", dir.display()))?;
+    let already = installed_ddi(session).await?;
+
+    report(progress, s, false, "Asking Apple to sign the disk image (Cryptex1) for this device");
+    // The steps of idevice's `cryptexd::install_ddi`, with its public calls. Not that function
+    // itself: its future isn't `Send` (see `CryptexdLink`), so the Tauri shell couldn't spawn
+    // setup. Each routine needs its own connection: cryptexd closes it after one.
+    let chip_instance = step("cryptexd personalization identifiers", cryptexd(session).await?.read_personalization_identifiers()).await?;
+    let nonce_domain = assets.nonce_domain().map_err(|e| anyhow::anyhow!("the Cryptex1 disk image is unusable ({e:?})"))?;
+    let nonce = step("cryptexd nonce", cryptexd(session).await?.cryptex_nonce(nonce_domain)).await?;
+    let mut tss = idevice::tss::TSSRequest::new();
+    tss.add_cryptex1_tags(&assets.build_identity, &chip_instance, &nonce)
+        .map_err(|e| anyhow::anyhow!("the Cryptex1 disk image is unusable ({e:?})"))?;
+    let signed = tokio::time::timeout(Duration::from_secs(120), tss.send())
+        .await
+        .map_err(|_| anyhow::anyhow!("Apple's signing server (TSS) didn't answer in 120 s; check the network and try again"))?
+        .map_err(|e| anyhow::anyhow!("Apple's signing server (TSS) refused the Cryptex1 disk image ({e:?})"))?;
+    let signed = signed.into_dictionary().unwrap_or_default();
+    // Recent releases answer with the ticket under its own key, older ones under the AP key.
+    let im4m = signed
+        .get("Cryptex1,Ticket")
+        .or_else(|| signed.get("ApImg4Ticket"))
+        .and_then(|v| v.as_data())
+        .context("Apple's signing server (TSS) sent no Cryptex1 ticket")?
+        .to_vec();
+    let properties = assets.cryptex1_properties().map_err(|e| anyhow::anyhow!("the Cryptex1 disk image is unusable ({e:?})"))?;
+    let request = CryptexInstallRequest::new(
+        assets.image.clone(),
+        assets.trustcache.clone(),
+        im4m,
+        assets.info.clone(),
+        assets.volumehash.clone(),
+        properties,
+    );
+
+    report(progress, s, false, "Installing the disk image through cryptexd");
+    // A 17 MB upload: far longer than one step's timeout, especially over Wi-Fi.
+    let client = cryptexd(session).await?;
+    match tokio::time::timeout(Duration::from_secs(600), client.install(request)).await {
+        Err(_) => bail!(
+            "installing the developer disk image through cryptexd timed out (connection stalled); run \
+             `devicesteer setup disk-image` again"
+        ),
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => match already {
+            // Seen elsewhere: an installed but unmounted DDI cryptex blocks a new install. Removing
+            // it is the owner's call (it is the image Xcode installs too), so only say so.
+            Some(version) => bail!(
+                "installing the developer disk image through cryptexd failed ({e:?}). The device already holds one \
+                 (version {version}) that isn't mounted: ask the user to restart the device, then run `devicesteer \
+                 setup status`; if it is still not mounted, connecting the device to Xcode once replaces it"
+            ),
+            None => bail!("installing the developer disk image through cryptexd failed ({e:?})"),
+        },
+    }
+    match installed_ddi(session).await? {
+        Some(version) => report(progress, s, false, format!("Installed (version {version})")),
+        None => bail!("cryptexd accepted the developer disk image but doesn't list it as installed; run `devicesteer setup status`"),
+    }
+    Ok(())
+}
+
+/// cryptexd's client in our own type: connecting idevice's `CryptexdClient<Box<dyn ReadWrite>>`
+/// directly made setup's future not `Send` ("`RsdService` is not general enough"), as with the
+/// links in settings.rs.
+struct CryptexdLink(idevice::cryptexd::CryptexdClient<Box<dyn idevice::ReadWrite>>);
+
+impl idevice::RsdService for CryptexdLink {
+    fn rsd_service_name() -> std::borrow::Cow<'static, str> {
+        CRYPTEXD_SERVICE.into()
+    }
+
+    async fn from_stream(stream: Box<dyn idevice::ReadWrite>) -> Result<Self, IdeviceError> {
+        Ok(Self(idevice::cryptexd::CryptexdClient::new(stream).await?))
+    }
+}
+
+/// A fresh cryptexd connection: it serves one routine per connection.
+async fn cryptexd(session: &mut crate::Session) -> Result<idevice::cryptexd::CryptexdClient<Box<dyn idevice::ReadWrite>>> {
+    let link: CryptexdLink = session.connect().await?;
+    Ok(link.0)
+}
+
+/// The version of the DDI cryptex cryptexd lists as installed, if any.
+async fn installed_ddi(session: &mut crate::Session) -> Result<Option<String>> {
+    let list = step("installed cryptex list", cryptexd(session).await?.copy_installed()).await?;
+    Ok(list.into_iter().find(|c| c.identifier == DDI_CRYPTEX).map(|c| c.version))
+}
+
+/// The identifier cryptexd lists the developer disk image under.
+const DDI_CRYPTEX: &str = "com.apple.MobileAsset.DDI";
+
+/// The setup state once cryptexd took the image. The image mounter's list stays the one source of
+/// truth (PITFALLS #31), and the mount may lag the install, so it is read a few times.
+async fn status_after_cryptex(udid: &str, progress: &ProgressFn) -> Result<SetupStatus> {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let st = status(Some(udid)).await;
+        match st {
+            Ok(st) if st.state(SetupStep::DiskImage) == StepState::Done => return Ok(st),
+            _ if Instant::now() >= deadline => {
+                return st.and_then(|_| {
+                    Err(anyhow::anyhow!(
+                        "cryptexd installed the developer disk image, but the image mounter doesn't list it as mounted at \
+                         {MOUNT_PATH}. Run `devicesteer setup status` in a minute; if it is still missing, ask the user to \
+                         restart the device"
+                    ))
+                });
+            }
+            _ => {
+                report(progress, SetupStep::DiskImage, false, "Waiting for the device to mount the disk image");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+            }
+        }
+    }
+}
+
 // ---------- finding the disk image ----------
 
 /// A personalized DDI on disk: the build manifest and the two files its identity names.
@@ -711,6 +875,17 @@ pub struct DiskImageFiles {
     pub origin: String,
 }
 
+/// The disk image to put on a device, and how.
+#[derive(Debug, Clone)]
+pub enum DiskImage {
+    /// A build identity for the device's board and chip: signed by TSS, uploaded and mounted
+    /// through the image mounter.
+    Personalized(DiskImageFiles),
+    /// No identity lists the device, but `dir` holds the Cryptex1 identity, which names no board:
+    /// installed through cryptexd (PITFALLS #72).
+    Cryptex { dir: PathBuf, origin: String },
+}
+
 /// Where Xcode (and the CoreDevice support it installs) keeps the iOS DDI on macOS.
 const SYSTEM_DDI: &str = "/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore";
 
@@ -720,32 +895,70 @@ const SYSTEM_DDI: &str = "/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore
 /// tampered file can't be mounted. See docs/SETUP.md.
 const DDI_REPO_COMMIT: &str = "a9ae4c1c47105d195d860badf04c0e2a835b99d8";
 const DDI_REPO_DIR: &str = "PersonalizedImages/Xcode_iOS_DDI_Personalized";
-const DDI_FILES: [(&str, &str); 3] = [
+const DDI_FILES: &[(&str, &str)] = &[
     ("BuildManifest.plist", "3c4eee2be4a0a853044dc32dbbd62699302b1dfd317aaf4f1cf36368b7639bb0"),
     ("Image.dmg", "0de55b0ccde9d5790c9c9f4e1a413225443fce7ea75acb503aca11e7d8156646"),
     ("Image.dmg.trustcache", "f0fb56da2829f69b8aae113584349635738e68d77c82a726ed72040890f16bf4"),
 ];
+/// The Cryptex1 image from the same commit (the same bytes as Xcode 27's 27B52 copy), for devices
+/// no personalized identity lists.
+const DDI_CRYPTEX_DIR: &str = "PersonalizedImages/Xcode_iOS_DDI_Cryptex";
+const DDI_CRYPTEX_FILES: &[(&str, &str)] = &[
+    ("BuildManifest.plist", "537391eb2f37e604fc693f422c1568af97220067853e663391ba3e8258569d6e"),
+    ("Image.dmg", "500d4139f7963650e6c796d950267ed38909e7d183ad26bba073257529bfe173"),
+    ("Image.dmg.trustcache", "2719aa3f1c99245432512116fb8a56d55ec224c706e545772d4c17c1233ac475"),
+    ("Image.dmg.cryptex_info", "0180ee20ce5daa7978fe38f24c742361726789ea6af82c3c1d2afc480734a531"),
+    ("Image.dmg.root_hash", "5f3281961396be5fe008e11641ffc25c7db24c11d3789ff0c4ff0fa6d47b94ca"),
+];
 
-/// The disk image for a device (`board`, `chip` from its personalization identifiers), from the
-/// first of: `source`; `DEVICESTEER_DDI`; Xcode's copy on macOS; the download cache; a download.
-/// A folder whose manifest doesn't list the device is skipped, so an old Xcode doesn't block a
-/// newer phone.
-pub async fn find_disk_image(source: Option<&Path>, board: u64, chip: u64, progress: &ProgressFn) -> Result<DiskImageFiles> {
+/// The disk image for a device (`board`, `chip` from its personalization identifiers).
+///
+/// A personalized image comes from the first of: `source`; `DEVICESTEER_DDI`; Xcode's copy on
+/// macOS; the download cache; a download. A folder whose manifest doesn't list the device is
+/// skipped, so an old Xcode doesn't block a newer phone. When none lists it (a device newer than
+/// the images), the Cryptex1 image of the same places is used instead (PITFALLS #72).
+pub async fn find_disk_image(source: Option<&Path>, board: u64, chip: u64, progress: &ProgressFn) -> Result<DiskImage> {
     if let Some(dir) = source.map(Path::to_path_buf).or_else(|| std::env::var_os("DEVICESTEER_DDI").map(PathBuf::from)) {
-        return disk_image_in(&dir, board, chip, &dir.display().to_string())
-            .with_context(|| format!("{} holds no developer disk image for this device", dir.display()));
+        let origin = dir.display().to_string();
+        if let Some(f) = disk_image_in(&dir, board, chip, &origin)
+            .with_context(|| format!("{} holds no developer disk image for this device", dir.display()))?
+        {
+            return Ok(DiskImage::Personalized(f));
+        }
+        if has_cryptex_image(&dir) {
+            return Ok(DiskImage::Cryptex { dir, origin });
+        }
+        bail!(
+            "{} holds no developer disk image for this device: its BuildManifest.plist lists no build identity for \
+             the device's board, and no Cryptex1 image",
+            dir.display()
+        );
     }
+    let system = Path::new(SYSTEM_DDI);
     if cfg!(target_os = "macos")
-        && let Ok(f) = disk_image_in(Path::new(SYSTEM_DDI), board, chip, "Xcode's developer disk images")
+        && let Ok(Some(f)) = disk_image_in(system, board, chip, "Xcode's developer disk images")
     {
-        return Ok(f);
+        return Ok(DiskImage::Personalized(f));
     }
-    let cache = crate::paths::state_dir().join("ddi").join(&DDI_REPO_COMMIT[..12]);
-    if !DDI_FILES.iter().all(|(name, sha)| sha256_file(&cache.join(name)).is_some_and(|h| h == *sha)) {
-        download_disk_image(&cache, progress).await?;
+    let ddi = crate::paths::state_dir().join("ddi");
+    let cache = ddi.join(&DDI_REPO_COMMIT[..12]);
+    fetch_pinned(&cache, DDI_REPO_DIR, DDI_FILES, progress).await?;
+    if let Some(f) = disk_image_in(&cache, board, chip, "the downloaded developer disk image")? {
+        return Ok(DiskImage::Personalized(f));
     }
-    disk_image_in(&cache, board, chip, "the downloaded developer disk image")
-        .context("the downloaded developer disk image does not support this device; install Xcode once (it puts a newer one in /Library/Developer/DeveloperDiskImages) or pass --ddi")
+    // Newer than every personalized identity we have: the Cryptex1 image names no device.
+    if cfg!(target_os = "macos") && has_cryptex_image(system) {
+        return Ok(DiskImage::Cryptex { dir: system.to_path_buf(), origin: "Xcode's developer disk images".into() });
+    }
+    let cryptex = ddi.join(format!("{}-cryptex", &DDI_REPO_COMMIT[..12]));
+    fetch_pinned(&cryptex, DDI_CRYPTEX_DIR, DDI_CRYPTEX_FILES, progress).await?;
+    if has_cryptex_image(&cryptex) {
+        return Ok(DiskImage::Cryptex { dir: cryptex, origin: "the downloaded developer disk image".into() });
+    }
+    bail!(
+        "the downloaded developer disk image does not support this device; install Xcode once (it puts a newer one in \
+         /Library/Developer/DeveloperDiskImages) or pass --ddi"
+    )
 }
 
 fn sha256_file(path: &Path) -> Option<String> {
@@ -757,17 +970,25 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-async fn download_disk_image(dir: &Path, progress: &ProgressFn) -> Result<()> {
+/// Makes sure `dir` holds `files` (name, SHA-256) from the mirror's `repo_dir`, downloading what
+/// is missing or different.
+async fn fetch_pinned(dir: &Path, repo_dir: &str, files: &[(&str, &str)], progress: &ProgressFn) -> Result<()> {
+    if files.iter().all(|(name, sha)| sha256_file(&dir.join(name)).is_some_and(|h| h == *sha)) {
+        return Ok(());
+    }
     std::fs::create_dir_all(dir)?;
-    for (i, (name, sha)) in DDI_FILES.iter().enumerate() {
+    for (i, (name, sha)) in files.iter().enumerate() {
+        if sha256_file(&dir.join(name)).is_some_and(|h| h == *sha) {
+            continue;
+        }
         progress(Progress {
             step: SetupStep::DiskImage,
             waiting_for_user: false,
             message: format!("Downloading the developer disk image ({name})"),
-            fraction: Some(i as f64 / DDI_FILES.len() as f64),
+            fraction: Some(i as f64 / files.len() as f64),
             code: None,
         });
-        let url = format!("https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/{DDI_REPO_COMMIT}/{DDI_REPO_DIR}/{name}");
+        let url = format!("https://raw.githubusercontent.com/doronz88/DeveloperDiskImage/{DDI_REPO_COMMIT}/{repo_dir}/{name}");
         let res = tokio::time::timeout(Duration::from_secs(300), idevice::http::get(&url))
             .await
             .map_err(|_| anyhow::anyhow!("downloading {name} timed out; check the network, or pass --ddi"))?
@@ -786,40 +1007,64 @@ async fn download_disk_image(dir: &Path, progress: &ProgressFn) -> Result<()> {
     Ok(())
 }
 
-/// The DDI files in `dir` for the device, as its build manifest names them.
-fn disk_image_in(dir: &Path, board: u64, chip: u64, origin: &str) -> Result<DiskImageFiles> {
+/// The build manifest in `dir`.
+fn read_manifest(dir: &Path) -> Result<plist::Dictionary> {
+    let path = dir.join("BuildManifest.plist");
+    plist::from_file(&path).with_context(|| format!("no readable {}", path.display()))
+}
+
+/// The `Info.Path` a build identity gives `key`.
+fn manifest_path_of(identity: &plist::Dictionary, key: &str) -> Option<String> {
+    identity
+        .get("Manifest")?
+        .as_dictionary()?
+        .get(key)?
+        .as_dictionary()?
+        .get("Info")?
+        .as_dictionary()?
+        .get("Path")?
+        .as_string()
+        .map(str::to_owned)
+}
+
+/// The Cryptex1 payloads a build identity names, which [`Cryptex1Assets::load`] reads.
+///
+/// [`Cryptex1Assets::load`]: idevice::cryptexd::Cryptex1Assets::load
+const CRYPTEX_PAYLOADS: [&str; 4] =
+    ["Cryptex1,GenericDmg", "Cryptex1,GenericTrustCache", "Cryptex1,CryptexInfoPlist", "Cryptex1,GenericVolume"];
+
+/// Whether `dir` holds a Cryptex1 disk image: its manifest has the Cryptex1 identity and every
+/// file that identity names is there.
+fn has_cryptex_image(dir: &Path) -> bool {
+    let Ok(manifest) = read_manifest(dir) else { return false };
+    let Ok(identity) = idevice::tss::select_cryptex_build_identity(&manifest) else { return false };
+    CRYPTEX_PAYLOADS.iter().all(|k| manifest_path_of(identity, k).is_some_and(|p| dir.join(p).is_file()))
+}
+
+/// The personalized DDI files in `dir` for the device, as its build manifest names them. `None`
+/// when the manifest lists no build identity for the device's board and chip (a device newer than
+/// the image). The Cryptex1 identity has no board or chip, so it never matches here.
+fn disk_image_in(dir: &Path, board: u64, chip: u64, origin: &str) -> Result<Option<DiskImageFiles>> {
     let manifest_path = dir.join("BuildManifest.plist");
-    let manifest: plist::Dictionary =
-        plist::from_file(&manifest_path).with_context(|| format!("no readable {}", manifest_path.display()))?;
-    let identity = idevice::tss::select_build_identity(&manifest, board, chip, None)
-        .map_err(|_| anyhow::anyhow!("{} lists no build identity for this device", manifest_path.display()))?;
-    let path_of = |key: &str| {
-        identity
-            .get("Manifest")?
-            .as_dictionary()?
-            .get(key)?
-            .as_dictionary()?
-            .get("Info")?
-            .as_dictionary()?
-            .get("Path")?
-            .as_string()
-            .map(str::to_owned)
+    let manifest = read_manifest(dir)?;
+    let Ok(identity) = idevice::tss::select_build_identity(&manifest, board, chip, None) else {
+        return Ok(None);
     };
     // Xcode's copy keeps the names the manifest uses; the mirror renames them to Image.dmg*.
     let pick = |key: &str, fallback: &str| -> Result<PathBuf> {
-        let named = path_of(key).map(|p| dir.join(p));
+        let named = manifest_path_of(identity, key).map(|p| dir.join(p));
         match named {
             Some(p) if p.is_file() => Ok(p),
             _ if dir.join(fallback).is_file() => Ok(dir.join(fallback)),
             _ => bail!("{} has no {key} file", dir.display()),
         }
     };
-    Ok(DiskImageFiles {
+    Ok(Some(DiskImageFiles {
         image: pick("PersonalizedDMG", "Image.dmg")?,
         trust_cache: pick("LoadableTrustCache", "Image.dmg.trustcache")?,
         manifest: manifest_path,
         origin: origin.to_string(),
-    })
+    }))
 }
 
 #[cfg(test)]
@@ -937,15 +1182,57 @@ mod tests {
         // The named files are missing: the mirror's names stand in.
         std::fs::write(dir.join("Image.dmg"), b"x").unwrap();
         std::fs::write(dir.join("Image.dmg.trustcache"), b"x").unwrap();
-        let f = disk_image_in(&dir, 0x08, 0x8101, "test").unwrap();
+        let f = disk_image_in(&dir, 0x08, 0x8101, "test").unwrap().unwrap();
         assert!(f.image.ends_with("Image.dmg"));
         // Named files win.
         std::fs::write(dir.join("b.dmg"), b"x").unwrap();
         std::fs::write(dir.join("Firmware/b.dmg.trustcache"), b"x").unwrap();
-        let f = disk_image_in(&dir, 0x08, 0x8101, "test").unwrap();
+        let f = disk_image_in(&dir, 0x08, 0x8101, "test").unwrap().unwrap();
         assert!(f.image.ends_with("b.dmg"));
         assert!(f.trust_cache.ends_with("Firmware/b.dmg.trustcache"));
-        assert!(disk_image_in(&dir, 0x0E, 0x8101, "test").is_err());
+        // A board no identity lists: no personalized image, and no error.
+        assert!(disk_image_in(&dir, 0x0E, 0x8101, "test").unwrap().is_none());
+        assert!(!has_cryptex_image(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cryptex_identity_is_found_without_a_board_and_needs_its_files() {
+        let dir = std::env::temp_dir().join(format!("devicesteer-cryptex-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        fn info(path: &str) -> plist::Value {
+            plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                "Info".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([("Path".to_string(), plist::Value::String(path.into()))])),
+            )]))
+        }
+        let names = ["Image.dmg", "Image.dmg.trustcache", "Image.dmg.cryptex_info", "Image.dmg.root_hash"];
+        // As in Xcode 27's manifest: the last identity, with Cryptex1 keys and no ApBoardID/ApChipID.
+        let cryptex = plist::Value::Dictionary(plist::Dictionary::from_iter([
+            ("Cryptex1,ChipID".to_string(), plist::Value::String("0xFF10".into())),
+            (
+                "Info".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter([(
+                    "Variant".to_string(),
+                    plist::Value::String("iOS Customer Developer Disk Image Cryptex".into()),
+                )])),
+            ),
+            (
+                "Manifest".to_string(),
+                plist::Value::Dictionary(plist::Dictionary::from_iter(
+                    CRYPTEX_PAYLOADS.iter().zip(names).map(|(k, n)| (k.to_string(), info(n))),
+                )),
+            ),
+        ]));
+        let manifest = plist::Dictionary::from_iter([("BuildIdentities".to_string(), plist::Value::Array(vec![cryptex]))]);
+        plist::to_file_xml(dir.join("BuildManifest.plist"), &manifest).unwrap();
+        assert!(disk_image_in(&dir, 0x08, 0x8101, "test").unwrap().is_none());
+        assert!(!has_cryptex_image(&dir), "files missing");
+        for n in names {
+            std::fs::write(dir.join(n), b"x").unwrap();
+        }
+        assert!(has_cryptex_image(&dir));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

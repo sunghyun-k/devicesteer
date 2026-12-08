@@ -71,7 +71,9 @@ devicesteer setup forget --udid <UDID>          # drop this computer's Wi-Fi pai
   device's state (its `udid`); a device paired this way already trusts this computer, and the
   other steps work over Wi-Fi.
 - `disk-image` uses Xcode's copy when there is one, or downloads Apple's image (about 17 MB) the
-  first time; `--ddi <folder>` names another. Apple signs it for the device over the network.
+  first time; `--ddi <folder>` names another. Apple signs it for the device over the network. A
+  device newer than the image gets the image's Cryptex1 variant, installed through `cryptexd`
+  (another 17 MB download the first time); if that fails, the error says what to tell the user.
 
 ## Sessions: one goal, one session
 

@@ -6,7 +6,7 @@
 |---|---|---|---|
 | Trust this computer | `trust` | lockdown `Pair` over USB; the device asks "Trust This Computer?"; the pair record goes to usbmuxd | the user taps Trust and enters the passcode |
 | Developer Mode | `developer_mode` | AMFI shows the switch in Settings > Privacy & Security; setup waits while the device restarts | the user turns it on, taps Restart, then Turn On and the passcode |
-| Developer tools | `disk_image` | the personalized Developer Disk Image (DDI) is signed for the device by Apple's TSS server, uploaded and mounted | nobody; may be needed again after a restart (PITFALLS #32) |
+| Developer tools | `disk_image` | the personalized Developer Disk Image (DDI) is signed for the device by Apple's TSS server, uploaded and mounted (a device newer than the image gets its Cryptex1 variant through `cryptexd`) | nobody; may be needed again after a restart (PITFALLS #32) |
 
 Code: `crates/core/src/setup.rs`. CLI: `devicesteer setup [status|trust|developer-mode|disk-image|wifi|forget]`.
 Viewer: a device that isn't ready is listed with "Needs setup: <step>", and selecting it shows a
@@ -77,7 +77,8 @@ Apple. **This repository contains no Apple files**: the image is read from Xcode
 downloaded on the user's computer, never committed or bundled. `setup disk-image` looks, in order:
 
 1. `--ddi <folder>` or `DEVICESTEER_DDI`: a folder with `BuildManifest.plist` and the files it
-   names (or `Image.dmg` and `Image.dmg.trustcache`).
+   names (or `Image.dmg` and `Image.dmg.trustcache`). Xcode's `Restore` folder and either of the
+   mirror's folders below work.
 2. On macOS, `/Library/Developer/DeveloperDiskImages/iOS_DDI/Restore`, which Xcode installs (also
    through its first-launch platform install). Skipped when its manifest doesn't list the device,
    so an old Xcode doesn't block a newer phone.
@@ -88,21 +89,35 @@ downloaded on the user's computer, never committed or bundled. `setup disk-image
    (`PersonalizedImages/Xcode_iOS_DDI_Personalized`, the same files pymobiledevice3 uses), pinned
    to a commit and checked against SHA-256 hashes in `setup.rs` (`DDI_REPO_COMMIT`, `DDI_FILES`).
 
+**A device newer than the image** (its board is in no build identity of any source above) gets the
+image's Cryptex1 variant instead (PITFALLS #72): the manifest's last identity, which names no
+device. Apple's TSS server signs it for the device's chip instance and cryptex nonce, and the
+device's `cryptexd` installs it over the tunnel, not the image mounter. It comes from Xcode's
+`Restore` folder (same manifest, its own `.dmg`, trust cache, `.cryptex_info` and `.root_hash`), or
+from the mirror's `PersonalizedImages/Xcode_iOS_DDI_Cryptex` at the same commit (five files,
+`DDI_CRYPTEX_FILES`, cached in `<state dir>/ddi/<commit>-cryptex/`). A device the personalized
+image lists never takes this path. Whether the image is mounted is read the same way for both
+(the image mounter's list, PITFALLS #31). This path is not yet checked on a device.
+
 Whatever the source, the image only mounts with Apple's signature: TSS signs the manifest for
 this device's ECID and nonce, and the device checks the image against it. A modified image can't
 be mounted.
 
-To move the pin: pick a newer commit of that project, download the three files, put their SHA-256
-in `DDI_FILES` and the commit in `DDI_REPO_COMMIT`, and mount on a device. The mirror's iOS image
-has one build identity per board, so a device newer than its Xcode needs a newer pin (or
-`--ddi` pointing at a newer Xcode's `Restore` folder).
+To move the pin: pick a newer commit of that project, download the files of both folders, put
+their SHA-256 in `DDI_FILES` and `DDI_CRYPTEX_FILES` and the commit in `DDI_REPO_COMMIT`, and mount
+on a device. The mirror's personalized image has one build identity per board, so a device newer
+than its Xcode falls back to the Cryptex1 image until the pin moves (or `--ddi` points at a newer
+Xcode's `Restore` folder).
 
 ## What leaves the computer
 
 - The TSS request to Apple (`gs.apple.com`): the device's chip and board ids, ECID and nonce, as
   Xcode sends them.
+- For the Cryptex1 image (a device newer than the image), the TSS request carries the chip
+  instance cryptexd reports and its cryptex nonce instead.
 - The download from GitHub (`raw.githubusercontent.com`), once per pin, only when no local copy
-  fits. Nothing about the device is sent.
+  fits (the Cryptex1 files only for a device the personalized image doesn't list). Nothing about
+  the device is sent.
 
 ## Installing on macOS from a terminal
 
