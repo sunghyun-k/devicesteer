@@ -10,7 +10,7 @@
 //!                   confirms after the restart
 //! disk_image        mobile_image_mounter: a personalized DDI, signed for this device by Apple's
 //!                   TSS server, uploaded and mounted. A device newer than the DDI: its Cryptex1
-//!                   variant, signed the same way and installed through cryptexd (PITFALLS #72)
+//!                   variant, signed the same way and installed through cryptexd (PITFALLS #75)
 //! ```
 
 use std::{
@@ -269,7 +269,7 @@ const MOUNT_PATH: &str = "/System/Developer";
 ///
 /// Not `LookupImage`: when Xcode 27 mounted the image (through cryptexd, from a MobileAsset) it
 /// answers with no signature although the image is mounted (PITFALLS #31). The list showed that
-/// image, so it is also the check after our own cryptexd install (PITFALLS #72).
+/// image, so it is also the check after our own cryptexd install (PITFALLS #75).
 async fn disk_image_mounted(provider: &UsbmuxdProvider) -> Result<bool> {
     let mut mounter = step("image mounter connection", ImageMounter::connect(provider)).await?;
     let list = step("mounted image list", mounter.copy_devices()).await?;
@@ -731,7 +731,7 @@ const CRYPTEXD_SERVICE: &str = "com.apple.security.cryptexd.remote";
 
 /// Installs the Cryptex1 developer disk image in `dir` through cryptexd, over the tunnel: Apple
 /// signs a Cryptex1 ticket for the device's chip instance and cryptex nonce, then cryptexd takes
-/// the image (PITFALLS #72). For a device the PersonalizedDMG identities don't cover.
+/// the image (PITFALLS #75). For a device the PersonalizedDMG identities don't cover.
 ///
 /// Never removes a cryptex already on the device: when one is installed but not mounted the
 /// install is tried anyway, and a failure says what to do instead.
@@ -882,7 +882,7 @@ pub enum DiskImage {
     /// through the image mounter.
     Personalized(DiskImageFiles),
     /// No identity lists the device, but `dir` holds the Cryptex1 identity, which names no board:
-    /// installed through cryptexd (PITFALLS #72).
+    /// installed through cryptexd (PITFALLS #75).
     Cryptex { dir: PathBuf, origin: String },
 }
 
@@ -916,7 +916,7 @@ const DDI_CRYPTEX_FILES: &[(&str, &str)] = &[
 /// A personalized image comes from the first of: `source`; `DEVICESTEER_DDI`; Xcode's copy on
 /// macOS; the download cache; a download. A folder whose manifest doesn't list the device is
 /// skipped, so an old Xcode doesn't block a newer phone. When none lists it (a device newer than
-/// the images), the Cryptex1 image of the same places is used instead (PITFALLS #72).
+/// the images), the Cryptex1 image of the same places is used instead (PITFALLS #75).
 pub async fn find_disk_image(source: Option<&Path>, board: u64, chip: u64, progress: &ProgressFn) -> Result<DiskImage> {
     if let Some(dir) = source.map(Path::to_path_buf).or_else(|| std::env::var_os("DEVICESTEER_DDI").map(PathBuf::from)) {
         let origin = dir.display().to_string();

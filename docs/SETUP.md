@@ -90,7 +90,7 @@ downloaded on the user's computer, never committed or bundled. `setup disk-image
    to a commit and checked against SHA-256 hashes in `setup.rs` (`DDI_REPO_COMMIT`, `DDI_FILES`).
 
 **A device newer than the image** (its board is in no build identity of any source above) gets the
-image's Cryptex1 variant instead (PITFALLS #72): the manifest's last identity, which names no
+image's Cryptex1 variant instead (PITFALLS #75): the manifest's last identity, which names no
 device. Apple's TSS server signs it for the device's chip instance and cryptex nonce, and the
 device's `cryptexd` installs it over the tunnel, not the image mounter. It comes from Xcode's
 `Restore` folder (same manifest, its own `.dmg`, trust cache, `.cryptex_info` and `.root_hash`), or
