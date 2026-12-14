@@ -187,7 +187,7 @@ impl Apps {
         Self { adapter, rsd }
     }
 
-    async fn connect<T: RsdService>(&mut self) -> Result<T> {
+    pub(crate) async fn connect<T: RsdService>(&mut self) -> Result<T> {
         connect_service(&mut self.adapter, &mut self.rsd).await
     }
 

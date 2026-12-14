@@ -86,7 +86,7 @@ const USB_CHECK: Duration = Duration::from_secs(5);
 /// While video is wanted and the tunnel couldn't be reopened, how long until it is tried again.
 const REOPEN_EVERY: Duration = Duration::from_secs(5);
 /// Commands that put input on the device.
-const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect", "rotate", "app_terminate", "app_install", "app_uninstall"];
+const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect", "rotate", "app_terminate", "app_install", "app_uninstall", "app_files_push"];
 /// How long a reading of the VoiceOver switch is trusted before an input reads it again.
 const VOICEOVER_CHECK: Duration = Duration::from_secs(5);
 /// How often the lock state is asked for while the device session is open (PITFALLS #78).
@@ -1127,7 +1127,7 @@ impl Daemon {
         r
     }
 
-    /// `app list`, `install`, `uninstall` and `terminate`. They run on the device session's tunnel
+    /// `app list`, `install`, `uninstall`, `terminate` and `files`. They run on the device session's tunnel
     /// but without holding the device: an install can take minutes, and the viewer's touches and
     /// the screen go on meanwhile.
     async fn app_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
@@ -1153,6 +1153,21 @@ impl Daemon {
                 apps.install(std::path::Path::new(path)).await.map(|app| json!({ "installed": app }))
             }
             "app_uninstall" => apps.uninstall(bundle_id()?).await.map(|app| json!({ "uninstalled": app })),
+            "app_files_list" => {
+                let path = req.args.get("path").and_then(Value::as_str).unwrap_or("/");
+                apps.list_files(bundle_id()?, path).await.map(|(scope, path, entries)| json!({ "scope": scope, "path": path, "entries": entries }))
+            }
+            "app_files_pull" | "app_files_push" => {
+                let path = req.args.get("path").and_then(Value::as_str).with_context(|| format!("{} needs path", req.cmd))?;
+                let local = req.args.get("local").and_then(Value::as_str).with_context(|| format!("{} needs local", req.cmd))?;
+                let local = std::path::Path::new(local);
+                let r = if req.cmd == "app_files_pull" {
+                    apps.pull_files(bundle_id()?, path, local).await
+                } else {
+                    apps.push_files(bundle_id()?, local, path).await
+                };
+                r.map(|(scope, path, done)| json!({ "scope": scope, "path": path, "local": local, "files": done.files, "bytes": done.bytes }))
+            }
             other => Err(anyhow!("unknown app command {other}")),
         };
         if let Err(e) = &r
@@ -2267,7 +2282,9 @@ impl Daemon {
                 "screenshot" => self.screenshot(&req).await,
                 "wait" => self.wait_cmd(&req).await,
                 // Boxed: installing holds a large future (it overflowed the stack inline).
-                "app_list" | "app_terminate" | "app_install" | "app_uninstall" => Box::pin(self.app_cmd(&req)).await,
+                "app_list" | "app_terminate" | "app_install" | "app_uninstall" | "app_files_list" | "app_files_pull" | "app_files_push" => {
+                    Box::pin(self.app_cmd(&req)).await
+                }
                 cmd if SETTLE_COMMANDS.contains(&cmd) && req.args.get("settle").and_then(Value::as_bool) == Some(true) => {
                     self.input_then_settle(&req).await
                 }

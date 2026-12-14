@@ -517,6 +517,35 @@ enum AppAction {
     Uninstall { bundle_id: String },
     /// Stop a running app at once, as swiping it away in the app switcher does.
     Terminate { bundle_id: String },
+    /// An app's files: its container (Documents, Library, tmp) for a development build, or the
+    /// Documents folder an app shares. For the app the user is developing.
+    Files {
+        #[command(subcommand)]
+        action: FilesAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum FilesAction {
+    /// The entries of a folder in the container (default: its top), with kind, size and change time.
+    List { bundle_id: String, path: Option<String> },
+    /// Copy a file or folder from the container to this computer.
+    Pull {
+        bundle_id: String,
+        /// In the container, such as /Documents/data.json or /Library/Preferences.
+        path: String,
+        /// Where it goes here; a folder is copied with its contents into this folder.
+        #[arg(long, short)]
+        out: PathBuf,
+    },
+    /// Copy a file or folder from this computer into the container, replacing files of the same
+    /// name. Changes the app's data: only when the user asked.
+    Push {
+        bundle_id: String,
+        local: PathBuf,
+        /// Where it goes in the container, such as /Documents/data.json.
+        path: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -912,6 +941,15 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 AppAction::Install { path } => ("app_install", json!({ "path": std::path::absolute(&path)? })),
                 AppAction::Uninstall { bundle_id } => ("app_uninstall", json!({ "bundle_id": bundle_id })),
                 AppAction::Terminate { bundle_id } => ("app_terminate", json!({ "bundle_id": bundle_id })),
+                AppAction::Files { action: FilesAction::List { bundle_id, path } } => {
+                    ("app_files_list", json!({ "bundle_id": bundle_id, "path": path }))
+                }
+                AppAction::Files { action: FilesAction::Pull { bundle_id, path, out } } => {
+                    ("app_files_pull", json!({ "bundle_id": bundle_id, "path": path, "local": std::path::absolute(&out)? }))
+                }
+                AppAction::Files { action: FilesAction::Push { bundle_id, local, path } } => {
+                    ("app_files_push", json!({ "bundle_id": bundle_id, "path": path, "local": std::path::absolute(&local)? }))
+                }
             };
             target.client().await?.request(cmd, args).await?
         }
@@ -925,6 +963,18 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 AppAction::Terminate { bundle_id } => {
                     let pids = apps.terminate(&bundle_id).await?;
                     json!({ "terminated": bundle_id, "was_running": !pids.is_empty(), "pids": pids })
+                }
+                AppAction::Files { action: FilesAction::List { bundle_id, path } } => {
+                    let (scope, path, entries) = apps.list_files(&bundle_id, path.as_deref().unwrap_or("/")).await?;
+                    json!({ "scope": scope, "path": path, "entries": entries })
+                }
+                AppAction::Files { action: FilesAction::Pull { bundle_id, path, out } } => {
+                    let (scope, path, done) = apps.pull_files(&bundle_id, &path, &out).await?;
+                    json!({ "scope": scope, "path": path, "local": out, "files": done.files, "bytes": done.bytes })
+                }
+                AppAction::Files { action: FilesAction::Push { bundle_id, local, path } } => {
+                    let (scope, path, done) = apps.push_files(&bundle_id, &local, &path).await?;
+                    json!({ "scope": scope, "path": path, "local": local, "files": done.files, "bytes": done.bytes })
                 }
             }
         }
