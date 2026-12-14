@@ -1127,7 +1127,7 @@ impl Daemon {
         r
     }
 
-    /// `app list`, `install`, `uninstall`, `terminate` and `files`. They run on the device session's tunnel
+    /// `app list`, `install`, `uninstall`, `terminate`, `files` and `crashes`. They run on the device session's tunnel
     /// but without holding the device: an install can take minutes, and the viewer's touches and
     /// the screen go on meanwhile.
     async fn app_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
@@ -1167,6 +1167,12 @@ impl Daemon {
                     apps.push_files(bundle_id()?, local, path).await
                 };
                 r.map(|(scope, path, done)| json!({ "scope": scope, "path": path, "local": local, "files": done.files, "bytes": done.bytes }))
+            }
+            "app_crashes_list" => apps.crashes(bundle_id()?).await.map(|reports| json!({ "reports": reports })),
+            "app_crashes_pull" => {
+                let name = req.args.get("name").and_then(Value::as_str).context("app_crashes_pull needs name")?;
+                let local = req.args.get("local").and_then(Value::as_str).context("app_crashes_pull needs local")?;
+                apps.pull_crash(bundle_id()?, name, std::path::Path::new(local)).await.map(|r| json!({ "report": r, "local": local }))
             }
             other => Err(anyhow!("unknown app command {other}")),
         };
@@ -2282,7 +2288,8 @@ impl Daemon {
                 "screenshot" => self.screenshot(&req).await,
                 "wait" => self.wait_cmd(&req).await,
                 // Boxed: installing holds a large future (it overflowed the stack inline).
-                "app_list" | "app_terminate" | "app_install" | "app_uninstall" | "app_files_list" | "app_files_pull" | "app_files_push" => {
+                "app_list" | "app_terminate" | "app_install" | "app_uninstall" | "app_files_list" | "app_files_pull" | "app_files_push"
+                | "app_crashes_list" | "app_crashes_pull" => {
                     Box::pin(self.app_cmd(&req)).await
                 }
                 cmd if SETTLE_COMMANDS.contains(&cmd) && req.args.get("settle").and_then(Value::as_bool) == Some(true) => {

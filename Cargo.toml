@@ -32,6 +32,8 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a8
   "afc",
   # An app's files (`app files`): its container, opened through house_arrest.
   "house_arrest",
+  # An app's crash reports (`app crashes`).
+  "crashreportcopymobile",
   # Device setup (`setup`): pairing, the Developer Mode switch, and mounting the personalized
   # Developer Disk Image, signed through Apple's TSS server.
   "pair",
