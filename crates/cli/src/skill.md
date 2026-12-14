@@ -398,6 +398,21 @@ devicesteer app files push com.example.myapp ./fixture.json /Documents/fixture.j
   Terminate the app first when it may hold the file open, and launch it again after.
 - A folder copy stops after 2,000 files. Paths start at the container's top; `..` is refused.
 
+### The app's crash reports
+
+```sh
+devicesteer app crashes list com.example.myapp                  # newest first, at most 50
+devicesteer app crashes pull com.example.myapp MyApp-2026-12-14-101500.ips -o crash.ips
+```
+
+- `list` gives each report's `name`, `time`, `version`, `kind` (`crash`, or the report's type
+  number for hangs and resource limits), `exception` (`EXC_BAD_ACCESS (SIGSEGV)`) and
+  `termination`. It moves new reports out first, so a crash from a moment ago is listed.
+- `pull` saves the `.ips` file (a JSON header line, then the JSON report with the threads and
+  their frames); read the crashed thread's frames to find the cause.
+- Only the named app's reports are read: the device's folder holds every app's, and the others
+  are the user's.
+
 ## Read an app's log (for its developer)
 
 When the user is developing an app and asks you to check what it logs, capture its entries from

@@ -36,6 +36,7 @@ devicesteer session finish                        # at the end of your reply
 - `devicesteer rotate left|right` turns the device a quarter turn as if the person turned it; `rotate restore` undoes it before the session ends. It takes `--settle`; refs from before a turn are refused.
 - `devicesteer app list` (installed apps with bundle id, version and pid while running; `--all` adds iOS's own), `app install <.ipa or .app>` (a development build installs only on devices its provisioning profile lists), `app terminate <bundle id>` and `app uninstall <bundle id>` (user-installed apps only, with their data). Install, uninstall and terminate only for an app the user named.
 - `devicesteer app files list|pull|push <bundle id> ...` reads and writes an app's container (`/Documents`, `/Library`, `/tmp`): the whole container for a development build, only a shared Documents folder for other apps. `push` only when the user asked.
+- `devicesteer app crashes list <bundle id>` lists that app's crash reports (time, version, exception, termination), newest first; `app crashes pull <bundle id> <name> -o <file>` saves one (.ips JSON). Only the named app's reports are read.
 - `devicesteer syslog start --app <bundle id>` (or `--process`, `--pid`) captures the log of the app under development, then `syslog read --after <cursor>` and `syslog stop`. A capture must name the app or process, stays in memory only and ends with the session; the device's log holds private data, so read only the lines the task needs.
 
 ## Setup

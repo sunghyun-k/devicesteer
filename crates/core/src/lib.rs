@@ -16,6 +16,7 @@
 
 mod apps;
 mod container;
+mod crashes;
 pub mod ax;
 mod control;
 mod coredevice;
@@ -45,6 +46,7 @@ pub mod trace;
 mod typing;
 
 pub use apps::{AppInfo, Apps};
+pub use crashes::CrashReport;
 pub use container::{ContainerEntry, ContainerScope, Transfer};
 pub use control::{Controller, Sent};
 pub use devices::{

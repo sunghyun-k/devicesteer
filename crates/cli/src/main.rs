@@ -523,6 +523,26 @@ enum AppAction {
         #[command(subcommand)]
         action: FilesAction,
     },
+    /// An app's crash reports (and its hang and resource reports). Only the named app's reports
+    /// are read.
+    Crashes {
+        #[command(subcommand)]
+        action: CrashesAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum CrashesAction {
+    /// The app's reports, newest first (at most 50): time, version, kind, exception, file name.
+    List { bundle_id: String },
+    /// Copy one report (an .ips file, JSON) to this computer.
+    Pull {
+        bundle_id: String,
+        /// The report's name, from `list`.
+        name: String,
+        #[arg(long, short)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -941,6 +961,10 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 AppAction::Install { path } => ("app_install", json!({ "path": std::path::absolute(&path)? })),
                 AppAction::Uninstall { bundle_id } => ("app_uninstall", json!({ "bundle_id": bundle_id })),
                 AppAction::Terminate { bundle_id } => ("app_terminate", json!({ "bundle_id": bundle_id })),
+                AppAction::Crashes { action: CrashesAction::List { bundle_id } } => ("app_crashes_list", json!({ "bundle_id": bundle_id })),
+                AppAction::Crashes { action: CrashesAction::Pull { bundle_id, name, out } } => {
+                    ("app_crashes_pull", json!({ "bundle_id": bundle_id, "name": name, "local": std::path::absolute(&out)? }))
+                }
                 AppAction::Files { action: FilesAction::List { bundle_id, path } } => {
                     ("app_files_list", json!({ "bundle_id": bundle_id, "path": path }))
                 }
@@ -963,6 +987,10 @@ async fn run(command: Command) -> Result<serde_json::Value> {
                 AppAction::Terminate { bundle_id } => {
                     let pids = apps.terminate(&bundle_id).await?;
                     json!({ "terminated": bundle_id, "was_running": !pids.is_empty(), "pids": pids })
+                }
+                AppAction::Crashes { action: CrashesAction::List { bundle_id } } => json!({ "reports": apps.crashes(&bundle_id).await? }),
+                AppAction::Crashes { action: CrashesAction::Pull { bundle_id, name, out } } => {
+                    json!({ "report": apps.pull_crash(&bundle_id, &name, &out).await?, "local": out })
                 }
                 AppAction::Files { action: FilesAction::List { bundle_id, path } } => {
                     let (scope, path, entries) = apps.list_files(&bundle_id, path.as_deref().unwrap_or("/")).await?;

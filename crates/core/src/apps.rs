@@ -168,6 +168,9 @@ pub struct AppInfo {
     pub pid: Option<i64>,
     #[serde(skip)]
     pub path: String,
+    /// The executable's file name, which names its crash reports.
+    #[serde(skip)]
+    pub executable: Option<String>,
 }
 
 impl AppInfo {
@@ -257,7 +260,7 @@ impl Apps {
     /// bundle id.
     async fn browse(&mut self, kind: &str, bundle_id: Option<&str>) -> Result<Vec<AppInfo>> {
         let mut client: InstallationProxyClient = self.connect().await?;
-        let attrs = ["CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion", "ApplicationType", "Path"];
+        let attrs = ["CFBundleIdentifier", "CFBundleDisplayName", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion", "ApplicationType", "Path", "CFBundleExecutable"];
         let mut options = plist::Dictionary::from_iter([
             ("ApplicationType".to_string(), plist::Value::String(kind.into())),
             ("ReturnAttributes".to_string(), plist::Value::Array(attrs.map(|a| plist::Value::String(a.into())).to_vec())),
@@ -300,6 +303,7 @@ fn app_info(d: &plist::Dictionary) -> Option<AppInfo> {
         build: get("CFBundleVersion"),
         kind: get("ApplicationType").map_or_else(|| "system".into(), |t| t.to_lowercase()),
         path: normalize(&get("Path")?),
+        executable: get("CFBundleExecutable"),
         pid: None,
         bundle_id,
     })

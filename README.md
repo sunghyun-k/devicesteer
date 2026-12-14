@@ -126,6 +126,7 @@ devicesteer app list   --udid <UDID>            # or app install MyApp.ipa, app 
                                                 # <bundle id>, app uninstall <bundle id>
 devicesteer app files pull --udid <UDID> <bundle id> /Documents -o out  # a development
                                                 # build's container; also list, push
+devicesteer app crashes list --udid <UDID> <bundle id>   # its crash reports; then pull one
 devicesteer record start --udid <UDID> -o screen.mp4   # then: record stop
 devicesteer settings set --udid <UDID> appearance dark # or text-size ax1, voiceover off,
                                                 # location set 37.3349 -122.0090, ...
