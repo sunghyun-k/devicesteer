@@ -21,6 +21,9 @@ sha2 = "0.10"
 shiguredo_mp4 = "=2026.3.0"
 # Screenshots: the device's 16-bit PNG is saved 8-bit (PITFALLS #63).
 png = "0.18"
+# The bundle id of an .ipa before it is sent; the same versions idevice builds for its installer.
+async_zip = { version = "0.0.18", features = ["tokio", "deflate"] }
+futures = "0.3"
 # Finds devices on the local network (`_remotepairing._tcp`) on macOS, and advertises this computer
 # for pairing; Windows finds devices through its own mDNS responder instead (PITFALLS #68).
 mdns-sd = { version = "0.22", default-features = false, features = ["async"] }

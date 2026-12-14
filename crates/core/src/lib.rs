@@ -43,6 +43,7 @@ pub mod setup;
 pub mod trace;
 mod typing;
 
+pub use apps::{AppInfo, Apps};
 pub use control::{Controller, Sent};
 pub use devices::{
     APPLE_DEVICES_STORE_URL, DeviceInfo, DeviceList, MIN_OS_MAJOR, Transport, UsbmuxdMissing, list_devices, unsupported_reason,

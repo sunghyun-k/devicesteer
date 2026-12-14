@@ -28,6 +28,8 @@ idevice = { git = "https://github.com/jkcoxson/idevice", rev = "49e95846aede47a8
   "dvt",
   # App names and bundle ids for `ui` (CoreDevice's app list is too slow).
   "installation_proxy",
+  # Installing apps (`app install`): packages go to the device's staging folder over AFC.
+  "afc",
   # Device setup (`setup`): pairing, the Developer Mode switch, and mounting the personalized
   # Developer Disk Image, signed through Apple's TSS server.
   "pair",

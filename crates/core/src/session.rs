@@ -37,6 +37,19 @@ pub struct ServiceInfo {
     pub features: Vec<String>,
 }
 
+/// Opens an RSD service over a tunnel.
+pub(crate) async fn connect_service<T: RsdService>(adapter: &mut AdapterHandle, rsd: &mut RsdHandshake) -> Result<T> {
+    let name = T::rsd_service_name();
+    if !rsd.services.contains_key(name.as_ref()) {
+        bail!(
+            "the device does not advertise {name}. If it is a developer service, the Developer \
+             Disk Image is probably not mounted (a restart can unmount it): run \
+             `devicesteer setup`, then retry"
+        );
+    }
+    step(&format!("{name} connection"), T::connect_rsd(adapter, rsd)).await
+}
+
 /// An open userspace tunnel to one device.
 ///
 /// Dropping it tears down the tunnel task and the heartbeat.
@@ -174,15 +187,13 @@ impl Session {
 
     /// Opens an RSD service over this tunnel.
     pub async fn connect<T: RsdService>(&mut self) -> Result<T> {
-        let name = T::rsd_service_name();
-        if !self.rsd.services.contains_key(name.as_ref()) {
-            bail!(
-                "the device does not advertise {name}. If it is a developer service, the Developer \
-                 Disk Image is probably not mounted (a restart can unmount it): run \
-                 `devicesteer setup`, then retry"
-            );
-        }
-        step(&format!("{name} connection"), T::connect_rsd(&mut self.adapter, &mut self.rsd)).await
+        connect_service(&mut self.adapter, &mut self.rsd).await
+    }
+
+    /// Installed apps, on this tunnel but apart from the session: an install can take minutes, and
+    /// the daemon runs it without holding the device.
+    pub fn apps(&self) -> crate::apps::Apps {
+        crate::apps::Apps::new(self.adapter.clone(), self.rsd.clone())
     }
 
     /// The tunnel, for services that open their own connections over it.
