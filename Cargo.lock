@@ -1172,7 +1172,9 @@ name = "devicesteer-core"
 version = "1.0.0-beta.7"
 dependencies = [
  "anyhow",
+ "async_zip",
  "base64 0.22.1",
+ "futures",
  "idevice",
  "libc",
  "mdns-sd",

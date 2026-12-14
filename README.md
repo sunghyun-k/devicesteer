@@ -8,7 +8,7 @@ https://github.com/user-attachments/assets/87d2fa16-3cd8-4961-99bb-e5d61fb6d757
 See it on the homepage: [devicesteer.sunghyunkim.com](https://devicesteer.sunghyunkim.com)
 
 An agent reads the screen's accessibility tree, taps (long press, double tap, several fingers),
-swipes, pinches, types, presses buttons, launches apps, turns the device to landscape and back,
+swipes, pinches, types, presses buttons, launches, installs and stops apps, turns the device to landscape and back,
 records the screen, reads the log of the app under development (in memory only, filtered to that
 app) and changes the device's settings (appearance, text size, Liquid Glass, accessibility
 switches, VoiceOver, simulated location). The viewer shows the live screen, where you
@@ -122,6 +122,8 @@ devicesteer pinch      --udid <UDID> 200,400 --scale 2   # two fingers; --rotate
 devicesteer type       --udid <UDID> "hello"    # paste for emoji; key for return, cmd+a, ...
 devicesteer button     --udid <UDID> home
 devicesteer launch     --udid <UDID> com.apple.calculator
+devicesteer app list   --udid <UDID>            # or app install MyApp.ipa, app terminate
+                                                # <bundle id>, app uninstall <bundle id>
 devicesteer record start --udid <UDID> -o screen.mp4   # then: record stop
 devicesteer settings set --udid <UDID> appearance dark # or text-size ax1, voiceover off,
                                                 # location set 37.3349 -122.0090, ...

@@ -297,6 +297,15 @@ enum Command {
         #[command(flatten)]
         settle: Settle,
     },
+    /// Installed apps: `list` them, `install` a build, `uninstall` one, or `terminate` a running
+    /// one. Install, uninstall and terminate change the user's device: only for an app the user
+    /// named.
+    App {
+        #[command(flatten)]
+        target: Target,
+        #[command(subcommand)]
+        action: AppAction,
+    },
     /// Press a hardware button: home, lock, volume_up, volume_down, or eject (with a hardware
     /// keyboard connected, shows or hides the on-screen keyboard).
     Button {
@@ -490,6 +499,24 @@ enum SessionAction {
     /// time left before it expires, whether the device is `locked` (null: it doesn't say). Without
     /// --session, the session using the device.
     Status,
+}
+
+#[derive(Subcommand)]
+enum AppAction {
+    /// The apps the user or a developer installed, by name, with each one's bundle id, version and,
+    /// while it runs, its pid. `--all` adds the apps that came with iOS.
+    List {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Install an .ipa or a built .app folder (a development build installs only on devices its
+    /// provisioning profile lists). An installed app with the same bundle id is replaced and keeps
+    /// its data. Can take minutes over Wi-Fi.
+    Install { path: PathBuf },
+    /// Remove an app the user or a developer installed, with its data. Only when the user asked.
+    Uninstall { bundle_id: String },
+    /// Stop a running app at once, as swiping it away in the app switcher does.
+    Terminate { bundle_id: String },
 }
 
 #[derive(Subcommand)]
@@ -877,6 +904,29 @@ async fn run(command: Command) -> Result<serde_json::Value> {
         Command::Launch { target, bundle_id, relaunch, settle } if !target.no_daemon => {
             let args = json!({ "bundle_id": bundle_id, "relaunch": relaunch, "settle": settle.settle });
             target.client().await?.request("launch", args).await?
+        }
+        Command::App { target, action } if !target.no_daemon => {
+            let (cmd, args) = match action {
+                AppAction::List { all } => ("app_list", json!({ "all": all })),
+                // The daemon may run from another folder.
+                AppAction::Install { path } => ("app_install", json!({ "path": std::path::absolute(&path)? })),
+                AppAction::Uninstall { bundle_id } => ("app_uninstall", json!({ "bundle_id": bundle_id })),
+                AppAction::Terminate { bundle_id } => ("app_terminate", json!({ "bundle_id": bundle_id })),
+            };
+            target.client().await?.request(cmd, args).await?
+        }
+        Command::App { target, action } => {
+            let session = Session::open(target.udid.as_deref()).await?;
+            let mut apps = session.apps();
+            match action {
+                AppAction::List { all } => json!({ "apps": apps.list(all).await? }),
+                AppAction::Install { path } => json!({ "installed": apps.install(&path).await? }),
+                AppAction::Uninstall { bundle_id } => json!({ "uninstalled": apps.uninstall(&bundle_id).await? }),
+                AppAction::Terminate { bundle_id } => {
+                    let pids = apps.terminate(&bundle_id).await?;
+                    json!({ "terminated": bundle_id, "was_running": !pids.is_empty(), "pids": pids })
+                }
+            }
         }
         Command::Record { target, action: RecordAction::Start { output } } if !target.no_daemon => {
             let path = std::path::absolute(&output)?;

@@ -359,6 +359,30 @@ devicesteer settings set location clear
   value from `settings` first.
 - A simulated location stays until cleared, even after the cable is unplugged. Clear it when done.
 
+## Apps: list, install, uninstall, terminate
+
+```sh
+devicesteer app list                          # apps the user or a developer installed; --all adds iOS's own
+devicesteer app install ./build/MyApp.ipa     # or a built .app folder; replaces the installed one
+devicesteer app terminate com.example.myapp   # stop it at once, as the app switcher does
+devicesteer app uninstall com.example.myapp   # removes the app and its data
+devicesteer launch com.example.myapp          # then open it
+```
+
+- `app list` gives each app's `bundle_id`, `name`, `version`, `build`, `kind` (`user` or `system`)
+  and, while it runs, its `pid`. Use it to find the bundle id `launch`, `terminate` and
+  `syslog start --app` take. The list is the user's: don't quote it beyond what the task needs.
+- **`install`, `uninstall` and `terminate` change the user's device: only for an app the user named.**
+  `uninstall` deletes the app's data and can't be undone; it only removes apps the user or a
+  developer installed, never iOS's own.
+- `install` takes an `.ipa` or a built `.app` folder (Xcode's `Build/Products/Debug-iphoneos/X.app`).
+  A development build installs only on devices its provisioning profile lists; when the device
+  refuses it, the error says so. It replaces an installed app with the same bundle id and keeps its
+  data, and can take minutes over Wi-Fi. The result is the app as installed.
+- `terminate` ends the app's process without asking it (unsaved work is lost), and says
+  `was_running: false` when there was nothing to stop. To start it fresh, `launch --relaunch` does
+  both.
+
 ## Read an app's log (for its developer)
 
 When the user is developing an app and asks you to check what it logs, capture its entries from

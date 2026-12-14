@@ -86,7 +86,7 @@ const USB_CHECK: Duration = Duration::from_secs(5);
 /// While video is wanted and the tunnel couldn't be reopened, how long until it is tried again.
 const REOPEN_EVERY: Duration = Duration::from_secs(5);
 /// Commands that put input on the device.
-const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect", "rotate"];
+const INPUT_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "launch", "touch", "settings_set", "key", "type", "paste", "clipboard_set", "keyboard", "keyboard_connect", "keyboard_disconnect", "rotate", "app_terminate", "app_install", "app_uninstall"];
 /// How long a reading of the VoiceOver switch is trusted before an input reads it again.
 const VOICEOVER_CHECK: Duration = Duration::from_secs(5);
 /// How often the lock state is asked for while the device session is open (PITFALLS #78).
@@ -1125,6 +1125,47 @@ impl Daemon {
             self.forget(&mut dev, e).await;
         }
         r
+    }
+
+    /// `app list`, `install`, `uninstall` and `terminate`. They run on the device session's tunnel
+    /// but without holding the device: an install can take minutes, and the viewer's touches and
+    /// the screen go on meanwhile.
+    async fn app_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
+        let note = self.check_agent(req)?;
+        let mut apps = {
+            let mut dev = self.device.lock().await;
+            self.controller(&mut dev).await?.session.apps()
+        };
+        let bundle_id = || req.args.get("bundle_id").and_then(Value::as_str).with_context(|| format!("{} needs bundle_id", req.cmd));
+        let r = match req.cmd.as_str() {
+            "app_list" => {
+                let all = req.args.get("all").and_then(Value::as_bool).unwrap_or(false);
+                apps.list(all).await.map(|list| json!({ "apps": list }))
+            }
+            "app_terminate" => {
+                let id = bundle_id()?;
+                *self.fast_poll_until.lock().unwrap() = Instant::now() + FAST_POLL_FOR;
+                // `was_running` and not a note: an agent's note can take the `note` field.
+                apps.terminate(id).await.map(|pids| json!({ "terminated": id, "was_running": !pids.is_empty(), "pids": pids }))
+            }
+            "app_install" => {
+                let path = req.args.get("path").and_then(Value::as_str).context("app_install needs path")?;
+                apps.install(std::path::Path::new(path)).await.map(|app| json!({ "installed": app }))
+            }
+            "app_uninstall" => apps.uninstall(bundle_id()?).await.map(|app| json!({ "uninstalled": app })),
+            other => Err(anyhow!("unknown app command {other}")),
+        };
+        if let Err(e) = &r
+            && is_connection_error(e)
+        {
+            let mut dev = self.device.lock().await;
+            self.forget(&mut dev, e).await;
+        }
+        let mut v = r?;
+        if let Some(note) = note {
+            v["note"] = json!(note);
+        }
+        Ok(v)
     }
 
     /// Where a `tap` or `pinch` goes: arg `point` `[x, y]`, or `target`, an `@eN` ref from the last
@@ -2225,6 +2266,8 @@ impl Daemon {
                 "session" => self.session_cmd(&req).await,
                 "screenshot" => self.screenshot(&req).await,
                 "wait" => self.wait_cmd(&req).await,
+                // Boxed: installing holds a large future (it overflowed the stack inline).
+                "app_list" | "app_terminate" | "app_install" | "app_uninstall" => Box::pin(self.app_cmd(&req)).await,
                 cmd if SETTLE_COMMANDS.contains(&cmd) && req.args.get("settle").and_then(Value::as_bool) == Some(true) => {
                     self.input_then_settle(&req).await
                 }
