@@ -383,6 +383,21 @@ devicesteer launch com.example.myapp          # then open it
   `was_running: false` when there was nothing to stop. To start it fresh, `launch --relaunch` does
   both.
 
+### The app's files
+
+```sh
+devicesteer app files list com.example.myapp /Documents         # kind, size, modified (Unix seconds)
+devicesteer app files pull com.example.myapp /Documents -o ./out  # a file or a whole folder
+devicesteer app files push com.example.myapp ./fixture.json /Documents/fixture.json
+```
+
+- The device opens the whole container (`/Documents`, `/Library`, `/tmp`) only for a development
+  build; any other app opens at most the Documents folder it shares (`scope: "documents"`), and
+  apps that came with iOS none. Use it for the app the user is developing.
+- `push` replaces files of the same name: it changes the app's data, so only when the user asked.
+  Terminate the app first when it may hold the file open, and launch it again after.
+- A folder copy stops after 2,000 files. Paths start at the container's top; `..` is refused.
+
 ## Read an app's log (for its developer)
 
 When the user is developing an app and asks you to check what it logs, capture its entries from
