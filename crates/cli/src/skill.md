@@ -164,8 +164,9 @@ Then end your reply and tell the user what to do. The viewer shows your reason. 
 ## Read the screen before you act
 
 ```sh
-devicesteer ui                 # the accessibility tree: elements with @eN refs, role, label, frame
+devicesteer ui                 # the accessibility tree: one line per element, with its @eN ref
 devicesteer ui --full          # also accessibility identifiers (slower)
+devicesteer audit              # the same reading, plus accessibility findings on its controls
 devicesteer screenshot -o /absolute/path/screen.png
 ```
 
@@ -173,6 +174,11 @@ devicesteer screenshot -o /absolute/path/screen.png
 most of it is the device capturing. `--raw` keeps the device's own PNG (16 bits per channel on most
 screens, about four times larger); you don't need it to read the screen.
 
+- Each element is one line: ref, role, label in quotes, then `value="..."`, `id="..."` (with
+  `--full`), the frame as `(x,y wxh)` in whole points, and flags (`selected`, `disabled`,
+  `focused`, other traits such as `header` or `back_button`). `pid=N` follows when more than one
+  app is on screen. `--objects` (on any command that reads the screen) prints JSON objects with
+  every field instead; you rarely need it.
 - **Read the screen before your first input** in a session. The user may have just been in another
   app. If it isn't the screen you expected, stop and ask.
 - `ui` lists the apps on screen and, on system screens, a `surface` (`home_screen`, `cover_sheet`
@@ -285,7 +291,8 @@ devicesteer swipe 200,873 200,500 --edge bottom --label "go to the home screen"
   shows it next to your touch, so the person watching can follow you.
 - A label that matches more than one element is refused with the matching refs; tap one by ref.
 - `swipe --place` slows to a stop before lifting, so content moves by the finger's distance and
-  stays there (a scroll step). Without it the content keeps coasting (a flick).
+  stays there (a scroll step). Without it the content keeps coasting (a flick). To scroll a list,
+  `scroll` (next section) does this for you.
 - `pinch` puts two fingers side by side around the point, `--distance` points apart (default 100,
   200 when `--scale` is below 1), and moves them over `--duration` ms (default 500). Both fingers
   must stay on the screen, or it is refused: move the center in or use a smaller scale.
@@ -297,6 +304,28 @@ devicesteer swipe 200,873 200,500 --edge bottom --label "go to the home screen"
   the screen (`ui`) to check the outcome before you report it or build on it.
 - An input may wait up to 3 s while the user's finger is on the viewer's screen; if they keep
   touching, it is refused. Read the screen again and retry.
+
+### Scroll
+
+`ui` lists only what is on screen: a row further down a list isn't in the reading until you scroll
+to it.
+
+```sh
+devicesteer scroll down --until "Privacy"   # swipe until an element with that text is on screen
+devicesteer scroll down                     # one step down, and the settled screen
+devicesteer scroll right --at 200,300 --until "Photos"  # through a point inside a carousel
+```
+
+- The direction is where the content you want is: `down` shows what is further down (the finger
+  moves up). Each step is a placed swipe through the middle of the screen (or `--at`), then a
+  reading once the screen holds still; the result is that reading, with its refs, and `scroll`
+  (`swipes`, `movement`, `found` refs for `--until`).
+- `movement: at_edge` means the last swipe left the screen as it was: the list is at its end, or
+  nothing under the swipe scrolls. With `--until`, that is an error, and so is running out of
+  swipes (`--max`, default 8, at most 30). Read the screen and decide; try `--at` a point inside
+  the list when the list doesn't fill the screen.
+- Each step takes a few seconds (the screen has to hold still). `--until` matches like
+  `wait --text`: part of a label or value, ignoring case.
 
 ### VoiceOver
 
@@ -412,6 +441,19 @@ devicesteer app crashes pull com.example.myapp MyApp-2026-12-14-101500.ips -o cr
   their frames); read the crashed thread's frames to find the cause.
 - Only the named app's reports are read: the device's folder holds every app's, and the others
   are the user's.
+
+## Check an app's accessibility (for its developer)
+
+```sh
+devicesteer audit
+```
+
+`audit` reads the screen as `ui` does and adds `audit.findings`, each with its `check`, `ref` and
+`detail`: `small_target` (a control under 44x44 points), `no_name` (a control VoiceOver can't
+name) and `shared_name` (controls of one role with the same label). It checks the controls of the
+apps on screen, not the system's. Findings are prompts to look at in the app, not failures: a
+small control can sit in a larger hit area the tree doesn't show. Report them; don't change the
+app's settings to make them go away.
 
 ## Read an app's log (for its developer)
 

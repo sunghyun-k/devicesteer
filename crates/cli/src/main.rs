@@ -22,6 +22,10 @@ use serde_json::json;
 struct Cli {
     #[command(subcommand)]
     command: Command,
+    /// Print each element of a screen reading (`ui`, `wait`, `--settle`) as a JSON object with
+    /// every field, instead of one line per element.
+    #[arg(long, global = true)]
+    objects: bool,
 }
 
 #[derive(clap::Args)]
@@ -134,6 +138,44 @@ enum Command {
         /// Give up after this many seconds (at most 120).
         #[arg(long, default_value_t = 10.0)]
         timeout: f64,
+        /// Read with accessibility identifiers (slower), as `ui --full`.
+        #[arg(long)]
+        full: bool,
+    },
+    /// Read the screen and check its controls for accessibility problems: touch targets under
+    /// 44x44 points, controls with no label, and controls of one role sharing a label. Prints the
+    /// reading as `ui` does, with `audit` (`findings`: check, ref, detail). Findings are prompts
+    /// for the app's developer, not failures; it changes nothing on the device.
+    Audit {
+        #[command(flatten)]
+        target: Target,
+        /// Also list containers with nothing to read and elements outside the screen.
+        #[arg(long)]
+        all: bool,
+    },
+    /// Scroll to bring content in a direction into view: `down` shows what is further down (the
+    /// finger moves up). Each step is a placed swipe through the middle of the screen (or `--at`),
+    /// followed by a reading once the screen holds still; prints that reading as `ui` does, with
+    /// `scroll` (`swipes`, `movement`: moved, at_edge or none). With `--until`, keeps scrolling
+    /// until an element whose label or value contains the text is on screen, and fails when the
+    /// list ends first.
+    Scroll {
+        #[command(flatten)]
+        target: Target,
+        #[command(flatten)]
+        label: Label,
+        /// Where the content you want is: up, down, left or right.
+        direction: String,
+        /// Scroll until an element whose label or value contains this (ignoring case) is on screen.
+        #[arg(long)]
+        until: Option<String>,
+        /// The most swipes to make (default 1, or 8 with --until; at most 30).
+        #[arg(long)]
+        max: Option<u32>,
+        /// Swipe through this point (`x,y`, screen points) instead of the middle of the screen:
+        /// inside the list to scroll, when it doesn't fill the screen.
+        #[arg(long)]
+        at: Option<String>,
         /// Read with accessibility identifiers (slower), as `ui --full`.
         #[arg(long)]
         full: bool,
@@ -675,7 +717,11 @@ enum MediaAction {
 /// macOS and Linux but overflows Windows' 1 MiB one (0xC00000FD on every device command). A
 /// thread of our own gets the same room everywhere, without a linker flag that only covers the
 /// main thread and only for builds that pass it.
-const STACK_SIZE: usize = 8 * 1024 * 1024;
+///
+/// Debug builds get more: the daemon polls every task on this one thread (a `LocalSet` on a
+/// current-thread runtime), and an unoptimized `ui` request overflowed 8 MiB there. The size is
+/// only reserved address space; pages are committed as the stack grows.
+const STACK_SIZE: usize = if cfg!(debug_assertions) { 64 } else { 8 } * 1024 * 1024;
 
 fn main() {
     let cli = Cli::parse();
@@ -719,11 +765,43 @@ fn run_command(cli: Cli) {
         .thread_stack_size(STACK_SIZE)
         .build()
         .expect("a tokio runtime");
+    let objects = cli.objects;
     match rt.block_on(run(cli.command)) {
-        Ok(value) => println!("{}", serde_json::to_string_pretty(&value).unwrap()),
+        Ok(mut value) => {
+            if !objects {
+                compact_readings(&mut value);
+            }
+            println!("{}", serde_json::to_string_pretty(&value).unwrap())
+        }
         Err(e) => {
             eprintln!("{}", json!({ "error": format!("{e:#}") }));
             std::process::exit(1);
+        }
+    }
+}
+
+/// Turns every screen reading in a result (`ui`, `wait`, the `ui` an input's `--settle` adds, the
+/// `element` a tap hit) into one line per element (`Element::line`). Readings are what an agent
+/// reads most, and as objects they cost several times as much.
+fn compact_readings(v: &mut serde_json::Value) {
+    use devicesteer_core::ax::Element;
+    let Some(obj) = v.as_object_mut() else { return };
+    let with_pid = obj.get("apps").and_then(|a| a.as_array()).is_some_and(|a| a.len() > 1);
+    if let Some(serde_json::Value::Array(items)) = obj.get_mut("elements") {
+        for item in items.iter_mut() {
+            if let Ok(e) = serde_json::from_value::<Element>(item.clone()) {
+                *item = json!(e.line(with_pid));
+            }
+        }
+    }
+    if let Some(item) = obj.get_mut("element")
+        && let Ok(e) = serde_json::from_value::<Element>(item.clone())
+    {
+        *item = json!(e.line(false));
+    }
+    for child in obj.values_mut() {
+        if child.is_object() {
+            compact_readings(child);
         }
     }
 }
@@ -882,6 +960,25 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             }
             let args = json!({ "text": text, "gone": gone, "changed": changed, "timeout": timeout, "full": full });
             target.client().await?.request("wait", args).await?
+        }
+        Command::Audit { target, all } => {
+            // Identifiers don't change what the checks find, so the quicker reading will do.
+            let mut v = Box::pin(run(Command::Ui { target, all, full: false })).await?;
+            let screen: devicesteer_core::ax::Screen = serde_json::from_value(v.clone())?;
+            let findings = screen.audit();
+            v["audit"] = json!({
+                "findings": findings,
+                "note": "advisory: look at each finding in the app (a small target may sit in a larger hit area); nothing on the device was changed",
+            });
+            v
+        }
+        Command::Scroll { target, label, direction, until, max, at, full } => {
+            if target.no_daemon {
+                anyhow::bail!("scroll needs the daemon; leave out --no-daemon");
+            }
+            let at = at.as_deref().map(parse_point).transpose()?.map(|(x, y)| [x, y]);
+            let args = json!({ "direction": direction, "until": until, "max": max, "at": at, "full": full, "label": label.label });
+            target.client().await?.request("scroll", args).await?
         }
         Command::Tap { target, at, label, hold, count, fingers, settle } if !target.no_daemon => {
             let mut args = target_args(&at);
