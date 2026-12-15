@@ -120,6 +120,74 @@ pub struct Element {
     pub pid: i64,
 }
 
+impl Element {
+    /// The element on one line, as `ui` prints it by default:
+    /// `@e4 button "Wi-Fi" value="On" id="wifi" (20,371 388x52) selected`.
+    ///
+    /// An agent reads every element of every reading, and the JSON object of one costs about
+    /// seven times as many bytes as this line. Frames are rounded to whole points (taps don't
+    /// need fractions); traits the role already says, and `static_text`, are left out. `pid`
+    /// is added only when the screen shows more than one app, the only time it tells anything.
+    pub fn line(&self, with_pid: bool) -> String {
+        let mut s = format!("{} {}", self.reference, self.role);
+        if let Some(label) = &self.label {
+            s.push_str(&format!(" {}", quote(label)));
+        }
+        if let Some(value) = &self.value {
+            s.push_str(&format!(" value={}", quote(value)));
+        }
+        if let Some(id) = &self.identifier {
+            s.push_str(&format!(" id={}", quote(id)));
+        }
+        match &self.frame {
+            Some(f) => s.push_str(&format!(
+                " ({},{} {}x{})",
+                f.x.round() as i64,
+                f.y.round() as i64,
+                f.w.round() as i64,
+                f.h.round() as i64
+            )),
+            None => s.push_str(" (no frame)"),
+        }
+        for t in self.traits.iter().filter(|t| **t != self.role && *t != "static_text" && *t != "not_enabled") {
+            s.push(' ');
+            s.push_str(t);
+        }
+        if !self.enabled {
+            s.push_str(" disabled");
+        }
+        if self.selected {
+            s.push_str(" selected");
+        }
+        if self.focused {
+            s.push_str(" focused");
+        }
+        if with_pid {
+            s.push_str(&format!(" pid={}", self.pid));
+        }
+        s
+    }
+}
+
+/// A string in double quotes, with quotes, backslashes and line breaks escaped so the line stays
+/// one line and the text can be read back exactly.
+fn quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
 fn yes() -> bool {
     true
 }
@@ -295,7 +363,73 @@ fn children_of(raw: &RawElement, all: bool) -> Vec<ObjKey> {
     if list.is_empty() { pick(second) } else { list }
 }
 
+/// Roles a person acts on, which `Screen::audit` checks.
+const CONTROL_ROLES: &[&str] = &["button", "link", "switch", "tab", "adjustable", "search_field", "text_field"];
+
+/// Apple's minimum touch target, in points (Human Interface Guidelines).
+const MIN_TARGET: f64 = 44.0;
+
+/// One accessibility problem `audit` found.
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Finding {
+    /// `small_target`, `no_name` or `shared_name`.
+    pub check: &'static str,
+    #[serde(rename = "ref")]
+    pub reference: String,
+    pub detail: String,
+}
+
 impl Screen {
+    /// Advisory accessibility checks on the controls of the apps on screen (all of them when only
+    /// system processes are): a touch target under 44x44 points, a control with no label (and,
+    /// for fields, no value), and controls of one role sharing a label. They are prompts for the
+    /// app's developer to look at, not failures: a small target can sit in a larger hit area the
+    /// tree doesn't show.
+    pub fn audit(&self) -> Vec<Finding> {
+        let system: Vec<i64> = self.apps.iter().filter(|a| a.system).map(|a| a.pid).collect();
+        let only_system = self.apps.iter().all(|a| a.system);
+        let controls: Vec<&Element> = self
+            .elements
+            .iter()
+            .filter(|e| CONTROL_ROLES.contains(&e.role.as_str()))
+            .filter(|e| only_system || !system.contains(&e.pid))
+            .collect();
+        let name = |e: &Element| e.label.as_deref().map(|l| clean(l).to_lowercase()).filter(|l| !l.is_empty());
+        let mut findings = Vec::new();
+        for e in &controls {
+            if let Some(f) = &e.frame
+                && (f.w.round() < MIN_TARGET || f.h.round() < MIN_TARGET)
+            {
+                findings.push(Finding {
+                    check: "small_target",
+                    reference: e.reference.clone(),
+                    detail: format!("{} is {}x{} points, under {MIN_TARGET}x{MIN_TARGET}", e.role, f.w.round(), f.h.round()),
+                });
+            }
+            let field = matches!(e.role.as_str(), "search_field" | "text_field");
+            let has_value = e.value.as_deref().is_some_and(|v| !v.trim().is_empty());
+            if name(e).is_none() && !(field && has_value) {
+                findings.push(Finding {
+                    check: "no_name",
+                    reference: e.reference.clone(),
+                    detail: format!("{} has no label: VoiceOver can't say what it is", e.role),
+                });
+            }
+        }
+        for e in &controls {
+            let Some(n) = name(e) else { continue };
+            let same = controls.iter().filter(|o| o.role == e.role && name(o).as_deref() == Some(n.as_str())).count();
+            if same > 1 {
+                findings.push(Finding {
+                    check: "shared_name",
+                    reference: e.reference.clone(),
+                    detail: format!("{same} {}s share the label {:?}", e.role, e.label.as_deref().unwrap_or_default()),
+                });
+            }
+        }
+        findings
+    }
+
     /// The application frames in a dump, by pid: an app in compatibility mode has its own size
     /// there (PITFALLS #70).
     pub(crate) fn app_frames(dump: &Dump) -> Vec<(i64, Rect)> {
@@ -945,5 +1079,49 @@ mod tests {
         assert!(s.find("i").unwrap_err().contains("elements match"));
         assert!(s.find("Bluetooth").is_err());
         assert!(s.find("@e9").is_err());
+    }
+
+    #[test]
+    fn line_is_compact_and_round_trips_text() {
+        let mut e = el(4, "button", "Wi-Fi");
+        e.frame = Some(Rect { x: 20.0, y: 370.7, w: 388.0, h: 52.3 });
+        e.traits = vec!["button".into(), "static_text".into(), "header".into()];
+        assert_eq!(e.line(false), r#"@e4 button "Wi-Fi" (20,371 388x52) header"#);
+
+        e.value = Some("On".into());
+        e.identifier = Some("wifi".into());
+        e.selected = true;
+        e.enabled = false;
+        assert_eq!(e.line(true), r#"@e4 button "Wi-Fi" value="On" id="wifi" (20,371 388x52) header disabled selected pid=1"#);
+
+        let q = Element { label: Some("say \"hi\"\nnow".into()), frame: None, ..el(2, "text", "") };
+        assert_eq!(q.line(false), r#"@e2 text "say \"hi\"\nnow" (no frame)"#);
+    }
+
+    #[test]
+    fn audit_flags_small_unnamed_and_shared_controls() {
+        let mut small = at(1, "button", 0.0, 0.0, 17.0, 22.0);
+        small.label = Some("Dictate".into());
+        let mut unnamed = at(2, "button", 0.0, 100.0, 60.0, 60.0);
+        unnamed.label = None;
+        let a = el(3, "button", "Edit");
+        let b = Element { frame: Some(Rect { x: 0.0, y: 300.0, w: 100.0, h: 50.0 }), ..el(4, "button", "edit ") };
+        let text = at(5, "text", 0.0, 400.0, 10.0, 10.0);
+        let mut field = at(6, "search_field", 0.0, 500.0, 300.0, 44.0);
+        field.label = None;
+        field.value = Some("Search".into());
+        let mut s = screen(vec![small, unnamed, a, b, text, field]);
+        s.elements[2].frame = Some(Rect { x: 0.0, y: 200.0, w: 100.0, h: 50.0 });
+        let found = s.audit();
+        let got: Vec<(&str, &str)> = found.iter().map(|f| (f.check, f.reference.as_str())).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("small_target", "@e1"),
+                ("no_name", "@e2"),
+                ("shared_name", "@e3"),
+                ("shared_name", "@e4"),
+            ]
+        );
     }
 }

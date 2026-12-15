@@ -17,7 +17,8 @@ The device is usually someone's personal phone. It is not a simulator.
 devicesteer session start "turn on dark mode"     # prints a session id
 export DEVICESTEER_SESSION=<id>                   # or --session <id> on each command
 devicesteer screenshot -o /absolute/path/screen.png
-devicesteer ui                                    # accessibility tree, elements with @eN refs
+devicesteer ui                                    # accessibility tree, one line per element with its @eN ref
+devicesteer scroll down --until "Privacy"         # swipe until an element with that text is on screen
 devicesteer tap @e12 --label "open Display settings" --settle   # result adds the settled screen
 devicesteer wait --text "Display & Brightness"    # read until it appears (or --gone, --changed)
 devicesteer session handoff --reason "enter your passcode"   # when a person is needed
@@ -29,6 +30,7 @@ devicesteer session finish                        # at the end of your reply
 - `ui` doesn't wait for the screen to settle: use `wait` or an input's `--settle`. A ref (`@eN`) in `tap` or `pinch` is refused once the screen turned or a foldable switched screens since that reading; read again.
 - `ui` and `session status` print `locked` (`null` when the device doesn't say). A locked device needs the user: hand off. `session start --keep-awake` keeps the device from locking itself while the agent drives (only while it is unlocked).
 - Read the screen before your first input. Give every tap, swipe, pinch and button a short `--label`; the viewer shows it next to the touch.
+- `ui` prints each element as one line (ref, role, label, value, frame `(x,y wxh)`, flags); `--objects` prints JSON objects instead. It lists only what is on screen: `scroll up|down|left|right` (`--until <text>`, `--max`, `--at x,y`) swipes and reads until the text appears, and reports `movement: at_edge` at the end of a list.
 - Gestures: `tap` (`--hold <ms>` long press, `--count 2` double tap, `--fingers <n>`), `swipe` (`--place` to stop without coasting, `--edge bottom` for a system edge swipe), `pinch` (`--scale`, `--rotate`), `button`. Each takes `--settle`.
 - If input is refused because the user took over or stopped the session, stop and tell the user. Don't retry or work around it.
 - Never approve permission, consent, sign-in or payment prompts, and never enter a passcode: hand off to the user.
@@ -37,6 +39,7 @@ devicesteer session finish                        # at the end of your reply
 - `devicesteer app list` (installed apps with bundle id, version and pid while running; `--all` adds iOS's own), `app install <.ipa or .app>` (a development build installs only on devices its provisioning profile lists), `app terminate <bundle id>` and `app uninstall <bundle id>` (user-installed apps only, with their data). Install, uninstall and terminate only for an app the user named.
 - `devicesteer app files list|pull|push <bundle id> ...` reads and writes an app's container (`/Documents`, `/Library`, `/tmp`): the whole container for a development build, only a shared Documents folder for other apps. `push` only when the user asked.
 - `devicesteer app crashes list <bundle id>` lists that app's crash reports (time, version, exception, termination), newest first; `app crashes pull <bundle id> <name> -o <file>` saves one (.ips JSON). Only the named app's reports are read.
+- `devicesteer audit` reads the screen and lists accessibility findings on the app's controls: `small_target` (under 44x44 points), `no_name`, `shared_name`. Advisory; it changes nothing.
 - `devicesteer syslog start --app <bundle id>` (or `--process`, `--pid`) captures the log of the app under development, then `syslog read --after <cursor>` and `syslog stop`. A capture must name the app or process, stays in memory only and ends with the session; the device's log holds private data, so read only the lines the task needs.
 
 ## Setup

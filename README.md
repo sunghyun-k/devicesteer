@@ -110,12 +110,13 @@ devicesteer setup wifi                          # or pair over Wi-Fi, no cable
 devicesteer session start --udid <UDID> "turn on dark mode"   # prints a session id
 export DEVICESTEER_SESSION=<id>                 # or --session <id> on each command
 devicesteer screenshot --udid <UDID> -o screen.png
-devicesteer ui         --udid <UDID>            # elements with @eN refs
+devicesteer ui         --udid <UDID>            # one line per element, with its @eN ref
 devicesteer tap        --udid <UDID> @e3 --label "open Display settings" --settle
                                                 # or a label, or x,y in points; --settle adds
                                                 # the screen once it holds still
 devicesteer wait       --udid <UDID> --text "Wi-Fi"   # or --gone, --changed; until it settles
 devicesteer swipe      --udid <UDID> 200,700 200,300
+devicesteer scroll     --udid <UDID> down --until "Privacy"   # swipe until it is on screen
 devicesteer tap        --udid <UDID> @e3 --hold 800 # long press; --count 2, --fingers 2
 devicesteer pinch      --udid <UDID> 200,400 --scale 2   # two fingers; --rotate 90
                                                 # (every gesture takes --settle)
@@ -123,6 +124,7 @@ devicesteer type       --udid <UDID> "hello"    # paste for emoji; key for retur
 devicesteer button     --udid <UDID> home
 devicesteer launch     --udid <UDID> com.apple.calculator
 devicesteer app list   --udid <UDID>            # or app install MyApp.ipa, app terminate
+devicesteer audit      --udid <UDID>            # small targets, unnamed and same-named controls
                                                 # <bundle id>, app uninstall <bundle id>
 devicesteer app files pull --udid <UDID> <bundle id> /Documents -o out  # a development
                                                 # build's container; also list, push

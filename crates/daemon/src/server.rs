@@ -107,6 +107,9 @@ const SETTLE_WAIT: Duration = Duration::from_secs(5);
 const SETTLE_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "key", "launch", "rotate"];
 /// `wait`'s default and longest time.
 const WAIT_DEFAULT: Duration = Duration::from_secs(10);
+/// How many swipes `scroll --until` makes by default, and at most.
+const SCROLL_PASSES: u32 = 8;
+const SCROLL_PASSES_MAX: u32 = 30;
 const WAIT_MAX: Duration = Duration::from_secs(120);
 /// Added to the result of input sent while VoiceOver is on.
 const VOICEOVER_WARNING: &str = "VoiceOver is on: a tap selects an element and a double tap activates it, so \
@@ -333,6 +336,28 @@ fn keyboard_event(c: &Controller) -> Value {
 }
 
 /// An input's optional `label`: a few words saying what it does, shown next to it in the viewer.
+/// The swipe `scroll` makes to bring content in `direction` into view: the finger moves the other
+/// way, through `at` (default: the middle of the screen), over 40% of the screen's height (60% of
+/// its width sideways). Both ends stay 10% inside the screen, off the edges where a swipe starts
+/// a system gesture (home, Control Center, back) instead of scrolling.
+fn scroll_swipe(direction: &str, (w, h): (f64, f64), at: Option<(f64, f64)>) -> Result<((f64, f64), (f64, f64))> {
+    let (cx, cy) = at.unwrap_or((w / 2.0, h / 2.0));
+    let (dx, dy) = match direction {
+        "down" => (0.0, -0.2 * h),
+        "up" => (0.0, 0.2 * h),
+        "right" => (-0.3 * w, 0.0),
+        "left" => (0.3 * w, 0.0),
+        _ => bail!("scroll's direction is up, down, left or right (where the content you want is)"),
+    };
+    let clamp = |v: f64, size: f64| v.clamp(0.1 * size, 0.9 * size);
+    let from = (clamp(cx - dx, w), clamp(cy - dy, h));
+    let to = (clamp(cx + dx, w), clamp(cy + dy, h));
+    if (from.0 - to.0).abs() + (from.1 - to.1).abs() < 40.0 {
+        bail!("the scroll point is too close to the screen's edge to swipe from; give --at a point nearer the middle");
+    }
+    Ok((from, to))
+}
+
 fn label(a: &Value) -> Result<Option<String>> {
     let Some(l) = a.get("label").filter(|v| !v.is_null()) else { return Ok(None) };
     let l = l.as_str().context("label is a string")?.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -1875,6 +1900,82 @@ impl Daemon {
         Ok(v)
     }
 
+    /// `scroll`: swipes (`--place`) to bring content in a direction into view and reads the settled
+    /// screen, once, or with `until` until an element with that text is on screen. Each swipe goes
+    /// through `device_op` like any input, so a human taking over stops it between swipes. A swipe
+    /// that leaves the screen as it was means the list is at its end (or isn't a list).
+    async fn scroll_cmd(self: &Arc<Self>, req: &Request) -> Result<Value> {
+        let a = &req.args;
+        let direction = a.get("direction").and_then(Value::as_str).context("scroll needs a direction: up, down, left or right")?;
+        let until = a.get("until").and_then(Value::as_str).map(str::trim).filter(|t| !t.is_empty());
+        let passes = match a.get("max").filter(|v| !v.is_null()) {
+            Some(v) => match v.as_u64() {
+                Some(n @ 1..) if n <= SCROLL_PASSES_MAX as u64 => n as u32,
+                _ => bail!("scroll's --max is a number of swipes from 1 to {SCROLL_PASSES_MAX}"),
+            },
+            None if until.is_some() => SCROLL_PASSES,
+            None => 1,
+        };
+        let at = a.get("at").filter(|v| !v.is_null()).map(point).transpose()?;
+        let full = a.get("full").and_then(Value::as_bool).unwrap_or(false);
+        let began = Instant::now();
+        let (mut reading, mut sig) = self.read_screen(req, full).await?;
+        let found = |v: &Value| -> Result<Vec<String>> {
+            let Some(text) = until else { return Ok(Vec::new()) };
+            let screen: Screen = serde_json::from_value(v.clone())?;
+            Ok(screen.with_text(text).iter().map(|e| e.reference.clone()).collect())
+        };
+        let summary = |swipes: u32, movement: &str, found: &[String]| {
+            let mut r = json!({ "direction": direction, "swipes": swipes, "movement": movement, "ms": began.elapsed().as_millis() as u64 });
+            if let Some(text) = until {
+                r["until"] = json!(text);
+                r["found"] = json!(found);
+            }
+            r
+        };
+        let hits = found(&reading)?;
+        if !hits.is_empty() {
+            reading["scroll"] = summary(0, "none", &hits);
+            return Ok(reading);
+        }
+        let size = (reading["width"].as_f64().unwrap_or(0.0), reading["height"].as_f64().unwrap_or(0.0));
+        let (from, to) = scroll_swipe(direction, size, at)?;
+        let label = label(a)?.unwrap_or_else(|| match until {
+            Some(t) => format!("scroll {direction} to find {t}"),
+            None => format!("scroll {direction}"),
+        });
+        for swipe in 1..=passes {
+            let since = Instant::now();
+            let args = json!({ "from": [from.0, from.1], "to": [to.0, to.1], "duration_ms": 300, "place": true, "label": label });
+            self.device_op(&Request { cmd: "swipe".into(), args, ..req.clone() }).await?;
+            let s = self.settle(req, Some(&sig), since, SETTLE_CHANGE_WAIT, SETTLE_WAIT).await?;
+            reading = s.reading;
+            let moved = s.changed != Some(false);
+            if moved {
+                sig = serde_json::from_value::<Screen>(reading.clone())?.signature();
+            }
+            let hits = found(&reading)?;
+            if !hits.is_empty() {
+                reading["scroll"] = summary(swipe, "moved", &hits);
+                return Ok(reading);
+            }
+            if !moved {
+                if let Some(text) = until {
+                    bail!(
+                        "no element with \"{text}\" came into view: swipe {swipe} {direction} left the screen as it was, so the list is at its end (or what is under the swipe doesn't scroll). Read the screen with `ui`; try the other direction, or `--at` a point inside the list"
+                    );
+                }
+                reading["scroll"] = summary(swipe, "at_edge", &[]);
+                return Ok(reading);
+            }
+        }
+        if let Some(text) = until {
+            bail!("no element with \"{text}\" came into view after {passes} swipes {direction}; the list goes on. Scroll on with a larger --max, or read the screen with `ui`");
+        }
+        reading["scroll"] = summary(passes, "moved", &[]);
+        Ok(reading)
+    }
+
     /// `syslog start`: a capture of the given processes' and apps' log entries.
     async fn syslog_start(self: &Arc<Self>, dev: &mut Device, req: &Request) -> Result<Value> {
         let a = &req.args;
@@ -2287,6 +2388,7 @@ impl Daemon {
                 "session" => self.session_cmd(&req).await,
                 "screenshot" => self.screenshot(&req).await,
                 "wait" => self.wait_cmd(&req).await,
+                "scroll" => self.scroll_cmd(&req).await,
                 // Boxed: installing holds a large future (it overflowed the stack inline).
                 "app_list" | "app_terminate" | "app_install" | "app_uninstall" | "app_files_list" | "app_files_pull" | "app_files_push"
                 | "app_crashes_list" | "app_crashes_pull" => {
@@ -2387,6 +2489,18 @@ async fn run(udid: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scroll_swipes_against_the_direction_inside_the_screen() {
+        let screen = (400.0, 1000.0);
+        assert_eq!(scroll_swipe("down", screen, None).unwrap(), ((200.0, 700.0), (200.0, 300.0)));
+        assert_eq!(scroll_swipe("up", screen, None).unwrap(), ((200.0, 300.0), (200.0, 700.0)));
+        assert_eq!(scroll_swipe("right", screen, None).unwrap(), ((320.0, 500.0), (80.0, 500.0)));
+        // Near the bottom edge: both ends stay 10% inside the screen.
+        assert_eq!(scroll_swipe("down", screen, Some((200.0, 850.0))).unwrap(), ((200.0, 900.0), (200.0, 650.0)));
+        assert!(scroll_swipe("down", screen, Some((200.0, 990.0))).is_ok());
+        assert!(scroll_swipe("sideways", screen, None).is_err());
+    }
 
     /// What the viewer showed after Wi-Fi dropped, and the forms the other calls take.
     const SEEN: &str = r#"com.apple.coredevice.configuration connection failed (connection error: Socket(Custom { kind: NetworkUnreachable, error: "adapter closed" }))"#;

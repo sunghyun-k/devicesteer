@@ -223,13 +223,14 @@
         <h3>For your agent: the CLI and skill</h3>
         <ul>
           <li><code>devicesteer</code> reads the screen's accessibility tree, takes screenshots, taps,
-            long-presses, double-taps, swipes, pinches, types, launches apps, turns the device to landscape
+            long-presses, double-taps, swipes, scrolls until a row shows up, pinches, types, launches apps, turns the device to landscape
             and back, changes settings and records the screen. Every command prints JSON; errors
             say what to do next.</li>
           <li>For app developers: <code>devicesteer app</code> installs your build (an .ipa or a built .app),
             lists, stops and uninstalls apps, copies files in and out of your app's container and fetches its
-            crash reports, and <code>devicesteer syslog</code> reads your app's log
-            entries after an input, filtered to that app and kept in memory only.</li>
+            crash reports, <code>devicesteer syslog</code> reads your app's log
+            entries after an input, filtered to that app and kept in memory only, and
+            <code>devicesteer audit</code> flags small touch targets and unlabeled controls.</li>
           <li>A bundled skill teaches Claude Code, Codex, Cursor, GitHub Copilot CLI and others how to use it.</li>
         </ul>
       </article>
