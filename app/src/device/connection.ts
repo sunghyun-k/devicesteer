@@ -115,6 +115,7 @@ export async function detach(): Promise<void> {
   hideSetup();
   hidePairing();
   window.clearInterval(statsTimer);
+  cancelHiddenPause();
   viewerGen++;
   const was = getViewer().attachedUdid;
   setViewer({ wantView: false, attachedUdid: undefined, recording: undefined, note: undefined });
@@ -192,6 +193,7 @@ async function attach(d: DeviceInfo): Promise<void> {
   }
   if (gen !== viewerGen) return;
   setViewer({ attachedUdid: d.udid });
+  if (frames && document.hidden) armHiddenPause();
   // The screen was asked for while attaching (a session started, View Screen): ask now.
   if (getViewer().wantView && !frames) void showScreen();
   // VoiceOver changes what taps do, so its warning shows whether or not the inspector is open.
@@ -206,11 +208,53 @@ async function attach(d: DeviceInfo): Promise<void> {
   }, 1000);
 }
 
+// While the window is hidden (minimized, the app hidden, covered), nobody sees the screen, but
+// its video keeps the device's screen-sharing session up, and with it the device's camera held
+// and its on-screen keyboard hidden (PITFALLS #83). After a grace that covers a quick switch away
+// and back, the frames are dropped as Stop Viewing drops them, but the stage keeps its last
+// picture and asks again when the window shows.
+const HIDDEN_GRACE_MS = 10_000;
+let hiddenTimer = 0;
+let pausedHidden = false;
+
+/** Page-long: drops the frames while the window stays hidden. */
+export function followVisibility(): void {
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      armHiddenPause();
+      return;
+    }
+    window.clearTimeout(hiddenTimer);
+    if (!pausedHidden) return;
+    pausedHidden = false;
+    if (getViewer().wantView) void showScreen();
+  });
+}
+
+function armHiddenPause(): void {
+  window.clearTimeout(hiddenTimer);
+  hiddenTimer = window.setTimeout(() => {
+    const s = getViewer();
+    if (!document.hidden || !s.wantView || !s.attachedUdid || pausedHidden) return;
+    pausedHidden = true;
+    endPress();
+    void backend.watch(false).catch(() => {});
+  }, HIDDEN_GRACE_MS);
+}
+
+function cancelHiddenPause(): void {
+  window.clearTimeout(hiddenTimer);
+  pausedHidden = false;
+}
+
 /** View Screen: asks for the frames. */
 export async function showScreen(): Promise<void> {
   const s = getViewer();
   const d = s.selected;
   if (!d || unusable(d) || d.setup || s.gone) return;
+  // Asked while hidden (a session started): the frames come, and go again after the grace.
+  cancelHiddenPause();
+  if (document.hidden) armHiddenPause();
   setViewer({ wantView: true });
   viewed.add(d.udid);
   if (s.stage !== "live") setStage("connecting", msg("stage.starting"));
@@ -240,6 +284,7 @@ export async function showScreen(): Promise<void> {
 export async function stopScreen(): Promise<void> {
   const s = getViewer();
   if (!s.wantView) return;
+  cancelHiddenPause();
   setViewer({ wantView: false });
   if (s.selected) viewed.delete(s.selected.udid);
   resetScreen();

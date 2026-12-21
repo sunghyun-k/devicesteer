@@ -708,6 +708,10 @@ enum MediaAction {
         #[arg(long)]
         video: bool,
     },
+    /// Give the device its camera and on-screen keyboard back: stop the daemon's media session
+    /// unless the viewer shows the screen or a recording runs, and the streams killed DeviceSteer
+    /// processes left running.
+    Release,
 }
 
 /// The stack for the thread that runs commands, and for the runtime's workers.
@@ -1247,6 +1251,12 @@ async fn run(command: Command) -> Result<serde_json::Value> {
             RecordAction::Stop => record::stop(target.udid.as_deref()).await?,
         },
         Command::Media { target, action } => match action {
+            MediaAction::Release if target.no_daemon => {
+                let session = Session::open(target.udid.as_deref()).await?;
+                let stopped = devicesteer_core::stop_leftovers(&session.udid, session.adapter(), session.rsd()).await?;
+                json!({ "udid": session.udid, "stopped_leftovers": stopped })
+            }
+            MediaAction::Release => target.client().await?.request("media_release", json!({})).await?,
             MediaAction::Status => {
                 let session = Session::open(target.udid.as_deref()).await?;
                 let status = devicesteer_core::server_status(session.adapter(), session.rsd()).await?;

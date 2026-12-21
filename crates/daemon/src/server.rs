@@ -657,6 +657,21 @@ impl Daemon {
         }
     }
 
+    /// Stops the media session (and the HID connection, which needs it) unless a viewer watches
+    /// or a recording runs. While it runs, the device holds its camera and keeps its on-screen
+    /// keyboard hidden (PITFALLS #83), so it goes as soon as the agent stops driving instead of
+    /// after [`MEDIA_IDLE`]; the next input starts a new one.
+    async fn release_media(self: &Arc<Self>, dev: &mut Device, why: &str) {
+        if self.want_video(dev) {
+            return;
+        }
+        let Some(c) = dev.controller.as_mut().filter(|c| c.media().is_some()) else { return };
+        match c.close().await {
+            Ok(()) => tracing::info!("media session stopped: {why}"),
+            Err(e) => tracing::warn!("stopping the media session ({why}) failed: {e:#}"),
+        }
+    }
+
     /// Puts the media session in the mode the subscribers and recording need, and keeps a frame
     /// stream on it while video is wanted.
     async fn sync_video(self: &Arc<Self>, dev: &mut Device) -> Result<()> {
@@ -1668,6 +1683,23 @@ impl Daemon {
                 r["note"] = json!("the capture and the entries it kept are gone");
                 Ok(r)
             }
+            "media_release" => {
+                self.release_media(dev, "asked to").await;
+                let kept = if dev.recording.is_some() {
+                    Some("a recording runs: `devicesteer record stop` ends it")
+                } else if self.want_video(dev) {
+                    Some("the viewer shows this device's screen: select another device or close the viewer")
+                } else {
+                    None
+                };
+                let c = self.controller(dev).await?;
+                let leftovers = devicesteer_core::stop_leftovers(&self.udid, c.session.adapter(), c.session.rsd()).await?;
+                let mut r = json!({ "released": kept.is_none(), "stopped_leftovers": leftovers });
+                if let Some(why) = kept {
+                    r["kept"] = json!(why);
+                }
+                Ok(r)
+            }
             "status" => {
                 let media = match dev.controller.as_mut() {
                     Some(c) => c.media_status().await.ok().flatten(),
@@ -2235,6 +2267,12 @@ impl Daemon {
                 self.lift_touch(&mut dev, |t| t.source == Source::Agent, "the agent handed off").await;
                 self.release_keys(&mut dev, |k| k.source == Source::Agent, "the agent handed off").await;
             }
+            if matches!(action, "handoff" | "finish") {
+                // The person may need the camera, Face ID or the on-screen keyboard now (a
+                // handoff is often for a passcode or a scan).
+                let mut dev = self.device.lock().await;
+                self.release_media(&mut dev, if action == "handoff" { "the agent handed off" } else { "the session finished" }).await;
+            }
             let ev = self.control.lock().unwrap().event();
             opened = self.tell_viewer(&ev);
             self.emit(ev);
@@ -2377,6 +2415,11 @@ impl Daemon {
                                 if let Some(losing) = losing {
                                     let mut dev = self.device.lock().await;
                                     self.drop_held_keyboard(&mut dev, |_, s| s == losing, "control changed").await;
+                                    // Taken over or stopped: the agent's input stream goes (a
+                                    // viewer that watches keeps its own).
+                                    if losing == Source::Agent {
+                                        self.release_media(&mut dev, "the agent lost the device").await;
+                                    }
                                 }
                                 Ok(self.control.lock().unwrap().event())
                             }
