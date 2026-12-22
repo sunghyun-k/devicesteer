@@ -101,6 +101,11 @@ devicesteer session finish                         # at the end of your reply
   are giving up on it): `session finish`. Don't leave it running "just in case": it keeps the
   viewer's panel up and other agents off the device. A session also ends by itself after 10 minutes
   without a command (30 while the user has the device).
+- **While you drive, the device's camera is unavailable** and its on-screen keyboard hidden: the
+  screen-sharing session that carries your input holds them. Finishing or handing off gives them
+  back at once (unless the viewer shows the screen), and so does 30 s without input. If the user
+  says the camera doesn't work after DeviceSteer, run `devicesteer media release`; its `kept` says
+  what still holds it.
 - **One session per device.** `session start` is refused while another session runs, with that
   session's id and name. Don't finish or force someone else's session; tell the user and let them
   decide (`session finish --force` is for the user, when that session's agent is gone).

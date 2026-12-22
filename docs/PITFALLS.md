@@ -14,15 +14,15 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 
 | Topic | Entries |
 |---|---|
-| Screen streams (displayservice) | #1, #2, #7, #11, #13, #27, #28, #65 |
+| Screen streams (displayservice) | #1, #2, #7, #11, #13, #27, #28, #65, #83 |
 | Connection and tunnel | #3, #4, #16, #50, #55 |
 | Screenshots | #5 |
 | Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76, #77, #79 |
 | Display info | #9, #27, #70, #73, #78, #79, #82 |
 | Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71, #78, #79, #80 |
-| Daemon | #14, #23, #77, #78 |
+| Daemon | #14, #23, #77, #78, #83 |
 | Device settings | #24 |
-| Viewer | #15, #18, #23, #26, #27, #29, #33, #34, #57, #64, #69 |
+| Viewer | #15, #18, #23, #26, #27, #29, #33, #34, #57, #64, #69, #83 |
 | Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65, #74 |
 | Keyboard, typing and clipboard | #35, #36, #37, #38, #39, #40, #41, #42, #44, #72 |
 | Windows host | #51, #52, #53, #54, #57, #59, #64 |
@@ -1785,3 +1785,46 @@ call to read the orientation without turning, or to set one outright.
 Not yet seen on our devices: whether the turn lasts until the device is moved (or the sensors win
 at once), what rotation lock changes, the home screen of an iPad and a foldable's panels, and
 whether the service needs the Developer Disk Image.
+
+### 83. The screen-sharing session holds the device's camera
+
+Observed on an iPhone 14 (iOS 27.2.1, USB), with the Camera app open on the rear camera and its
+viewfinder judged by the luminance of the middle of a screenshot (live: mean ~104, spread ~45;
+blocked: a flat dark grey, mean 16, spread 1.0):
+
+| Media sessions of ours on the device | Viewfinder |
+|---|---|
+| none | live |
+| input-only (the audio stream alone, #7), from the daemon or `media probe` | blocked |
+| audio and video (`media probe --video`) | blocked |
+| a probe killed with SIGKILL, its stream left behind | blocked |
+| right after `session finish` or `media release` stopped them | live within ~2 s |
+
+So any screen-sharing session holds the camera, however little it streams, and it comes back as
+soon as the session is stopped. agent-iphone (its README and lifecycle notes, read only) reports
+the same, and that the on-screen keyboard is hidden meanwhile (not checked here). It fits #7 from
+the other side: the device refuses our audio stream with 9022, "microphone or camera in use",
+during a call or a screen recording.
+
+Before this, our media session ran longer than the agent needed it:
+
+- Input keeps it up for [`MEDIA_IDLE`] (30 s) after the last input (#7).
+- A viewer that shows the screen keeps its video up for as long as it is attached, hidden or not.
+- A process killed before it stopped its streams leaves them on the device for their RTCP timeout
+  (an hour, `media.rs`); only the next session swept them.
+
+What DeviceSteer does about it:
+
+- The daemon stops the media session when the agent finishes, hands off (often for Face ID or a
+  passcode, which may need the camera and the keyboard), or loses the device to Take over or
+  Stop, unless a viewer shows the screen or a recording runs (`Daemon::release_media`). The next
+  input starts a new one (~0.2 s, #7).
+- The viewer drops its frames after the window has been hidden for 10 s (minimized, the app
+  hidden, covered: `visibilitychange`), keeps the last picture, and asks again when it shows
+  (`followVisibility` in `app/src/device/connection.ts`).
+- `devicesteer media release` stops the daemon's session (or says what keeps it) and the streams
+  that killed processes left behind (`stop_leftovers`), without starting one.
+
+Not yet checked: the front camera, Wi-Fi, an iPad, and the viewer's hidden-window pause on a
+device.
+

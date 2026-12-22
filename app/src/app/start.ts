@@ -4,7 +4,7 @@
 
 import * as backend from "../backend/commands";
 import type { AgentSession } from "../backend/types";
-import { select } from "../device/connection";
+import { followVisibility, select } from "../device/connection";
 import { unusable } from "../device/text";
 import { onLanguageChange, t } from "../i18n/i18n";
 import { installKeyboard } from "../input/keyboard";
@@ -59,6 +59,7 @@ export function startViewer(): void {
   followKeyboard();
   followSessions();
   followDevices();
+  followVisibility();
   initAgents();
   void firstLook();
 }

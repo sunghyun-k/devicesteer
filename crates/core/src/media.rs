@@ -578,19 +578,33 @@ impl MediaSession {
     }
 }
 
-/// Stops the streams of sessions an earlier process left running. Failures are logged, not
-/// fatal: they belong to another session, and the new one can still start.
-async fn sweep_leftovers(ctl: &mut MediaControl, marker: &Path) {
+/// Stops the streams of sessions an earlier process left running, and returns their ids.
+/// Failures are logged, not fatal: they belong to another session, and the new one can still
+/// start.
+async fn sweep_leftovers(ctl: &mut MediaControl, marker: &Path) -> Vec<String> {
     let me = std::process::id();
+    let mut stopped = Vec::new();
     for (id, pid) in marked(marker) {
         if pid.is_some_and(|p| p == me || process_alive(p)) {
             continue;
         }
         match tokio::time::timeout(STOP_WITHIN, ctl.stop_session(&id)).await {
-            Ok(Ok(())) => unmark(marker, &id),
+            Ok(Ok(())) => {
+                unmark(marker, &id);
+                stopped.push(id);
+            }
             other => tracing::warn!("media: leftover session {id} not stopped: {other:?}"),
         }
     }
+    stopped
+}
+
+/// Stops the streams that killed DeviceSteer processes left running on `udid`, without starting
+/// a session, and returns their session ids. Until then the device keeps the screen-sharing
+/// session up for its RTCP timeout (an hour), and with it the camera blocked (PITFALLS #83).
+pub async fn stop_leftovers(udid: &str, adapter: &AdapterHandle, rsd: &RsdHandshake) -> Result<Vec<String>> {
+    let mut ctl = MediaControl::connect(adapter, rsd).await?;
+    Ok(sweep_leftovers(&mut ctl, &paths::media_marker(udid)).await)
 }
 
 /// The device's media server status, without starting anything.

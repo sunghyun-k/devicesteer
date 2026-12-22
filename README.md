@@ -144,6 +144,12 @@ Output is JSON. Device commands go through a per-device daemon that the first co
 the agent drives. `screenshot` saves an 8-bit PNG; `--raw` keeps the device's
 16-bit one. `devicesteer --help` lists every command.
 
+While an agent drives a device, or the viewer shows its screen, the device's camera is unavailable
+and its on-screen keyboard hidden: the screen-sharing session that carries input holds them. They
+come back when the session finishes or is handed to you, 30 seconds after the last input, or 10
+seconds after the viewer's window is hidden. If the camera stays unavailable (a killed process can
+leave streams running), `devicesteer media release` stops them.
+
 **Agents:** run `devicesteer skill` for the usage guide that matches the binary (sessions, handing
 off to the user, reading the screen, labels). `skills/devicesteer/SKILL.md` is a bootstrap that
 points there.
