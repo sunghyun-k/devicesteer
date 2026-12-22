@@ -307,6 +307,24 @@ fn parse(output: &plist::Value) -> Result<Display> {
     })
 }
 
+/// Whether the screen is lit, from `getdisplayinfo`'s `backlightState` (PITFALLS #84): `off` while
+/// the device sleeps, as it does on its own seconds after the lock screen comes up. The panel
+/// isn't lit then, and touches, typing and screenshots (black) do nothing visible, while the
+/// accessibility tree still shows the app under the lock screen. `None` when no panel says.
+pub fn lit(output: &plist::Value) -> Option<bool> {
+    let states: Vec<&str> = output
+        .as_dictionary()?
+        .get("displays")?
+        .as_array()?
+        .iter()
+        .filter_map(|d| d.as_dictionary()?.get("backlightState")?.as_string())
+        .collect();
+    if states.is_empty() {
+        return None;
+    }
+    Some(states.iter().any(|b| *b != "off"))
+}
+
 /// How long one `getdisplayinfo` may take. It answers in 10 to 50 ms, but now and then not at
 /// all: a call left waiting held the device for the 12 s connection timeout (PITFALLS #27).
 const ASK_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -334,6 +352,13 @@ impl DisplayPoller {
     /// so the daemon keeps its session.
     pub async fn ask(&mut self) -> Result<Display> {
         parse(&self.ask_raw().await?)
+    }
+
+    /// [`Self::ask`], and whether the screen is lit ([`lit`]). The second is known even when the
+    /// first fails: a foldable with both panels dark names neither as the one in use.
+    pub async fn ask_lit(&mut self) -> Result<(Result<Display>, Option<bool>)> {
+        let raw = self.ask_raw().await?;
+        Ok((parse(&raw), lit(&raw)))
     }
 
     /// `getdisplayinfo`'s whole answer, every panel in it, for probes.
@@ -628,6 +653,29 @@ mod tests {
         assert_eq!(parse(&flat).unwrap().rotation, Rotation::R270);
         // No device orientation: the panel's own.
         assert_eq!(parse(&foldable(false)).unwrap().rotation, Rotation::R90);
+    }
+
+    #[test]
+    fn the_backlight_says_whether_the_screen_is_lit() {
+        // Seen on an iPhone with iOS 27.2.1: `off` asleep, `activeOn` after the side button.
+        let with = |state: Option<&str>| {
+            let mut out = parse_input_one_panel("rot0");
+            if let Some(state) = state {
+                let d = out.as_dictionary_mut().unwrap().get_mut("displays").unwrap().as_array_mut().unwrap()[0]
+                    .as_dictionary_mut()
+                    .unwrap();
+                d.insert("backlightState".into(), plist::Value::String(state.into()));
+            }
+            out
+        };
+        assert_eq!(lit(&with(Some("off"))), Some(false));
+        assert_eq!(lit(&with(Some("activeOn"))), Some(true));
+        assert_eq!(lit(&with(None)), None);
+        // The panel is still the one in use while it is dark.
+        assert!(parse(&with(Some("off"))).is_ok());
+        // A foldable: lit while either panel is.
+        assert_eq!(lit(&foldable_by_backlight("off", "inactiveOn")), Some(true));
+        assert_eq!(lit(&foldable_by_backlight("off", "off")), Some(false));
     }
 
     #[test]

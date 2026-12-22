@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
 members = ["crates/core", "crates/daemon", "crates/agents", "crates/cli", "app/src-tauri"]
+# Patched copies of dependencies (see `[patch.crates-io]`): built as dependencies, not linted or
+# tested with the workspace.
+exclude = ["vendor/jktcp"]
 
 [workspace.package]
 version = "1.0.0-beta.9"
@@ -79,3 +82,9 @@ opt-level = 3
 opt-level = 3
 [profile.dev.package.hmac]
 opt-level = 3
+
+[patch.crates-io]
+# idevice's userspace TCP stack with a fix not released yet: a flush cancelled while the transport
+# was busy sent the same bytes twice (PITFALLS #86; the "DeviceSteer patch" comment in
+# vendor/jktcp/src/adapter.rs). Drop this once a jktcp release has it.
+jktcp = { path = "vendor/jktcp" }

@@ -54,7 +54,7 @@ pub use devices::{
 };
 pub use display::{Display, DisplayPoller, Rotation};
 pub use typing::{KeyboardLanguage, Pasted, TypeMethod, Typed};
-pub use input::{Button, Edge, Input, MAX_FINGERS, Motion, Pinch, TAP_HOLD, TouchPhase, Via};
+pub use input::{Button, Edge, Input, Interrupt, MAX_FINGERS, Motion, Pinch, TAP_HOLD, TouchPhase, Via};
 pub use lock::{KeepAwake, LockProbe, LockState};
 pub use media::{MediaMode, MediaPacket, MediaSession, MediaStatus, StreamKind, StreamStatus, server_status, stop_leftovers};
 pub use record::{Frame, FrameStream, RecordSummary, Recorder};

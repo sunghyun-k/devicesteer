@@ -15,7 +15,7 @@ use crate::{
     apps::{AppDirectory, ProcName},
     ax::{AxClient, AxUnresponsive, BuildOptions, Dump, Geometry, Rect, Screen},
     display::Display,
-    input::{self, Button, Edge, Input, MAX_HOLD, MAX_TAPS, Motion, Pinch, TAP_HOLD, TouchPhase, Via},
+    input::{self, Button, Edge, Input, Interrupt, MAX_HOLD, MAX_TAPS, Motion, Pinch, TAP_HOLD, TouchPhase, Via},
     keyboard::Stroke,
     media::{MediaMode, MediaSession, MediaStatus},
 };
@@ -62,6 +62,8 @@ pub struct Controller {
     windows: HashMap<WindowKey, (Rect, Instant)>,
     /// Siri processes ended because they hid the screen (PITFALLS #71).
     siri_ended: crate::ax::Cooldown,
+    /// Raised when the caller of the current command went away (see [`Interrupt`]).
+    interrupt: Interrupt,
 }
 
 /// An app in compatibility mode on one screen: its pid, its own size and the screen's, in
@@ -95,6 +97,7 @@ impl Controller {
             last_screen: None,
             last_read_on: None,
             input_since_read: true,
+            interrupt: Interrupt::default(),
             processes: HashMap::new(),
             apps: AppDirectory::default(),
             apps_refreshed: false,
@@ -170,6 +173,14 @@ impl Controller {
         Ok(self.media.as_mut().expect("started above"))
     }
 
+    /// The [`Interrupt`] the following input checks: the daemon gives each command its client's.
+    pub fn set_interrupt(&mut self, interrupt: Interrupt) {
+        if let Some(i) = self.input.as_mut() {
+            i.interrupt = interrupt.clone();
+        }
+        self.interrupt = interrupt;
+    }
+
     async fn ensure_input(&mut self) -> Result<(&mut Input, Display)> {
         self.ensure_media().await?;
         let display = self.display().await?;
@@ -178,6 +189,7 @@ impl Controller {
             if self.want_keyboard {
                 input.connect_keyboard().await?;
             }
+            input.interrupt = self.interrupt.clone();
             self.input = Some(input);
         }
         Ok((self.input.as_mut().expect("opened above"), display))

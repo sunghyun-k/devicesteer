@@ -20,7 +20,7 @@ use std::{
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine;
 use devicesteer_core::{
-    Button, Clipboard, Controller, Edge, Pinch, TypeMethod, Via, DeviceSettings, Display, DisplayPoller, Frame, FrameStream,
+    Button, Clipboard, Controller, Edge, Interrupt, Pinch, TypeMethod, Via, DeviceSettings, Display, DisplayPoller, Frame, FrameStream,
     KeepAwake, LockProbe, LockState, MediaMode, Motion, RecordSummary, Recorder, Resampler, Session, Setting, TAP_HOLD, Toggle,
     TouchPhase, Transport,
     ax::{AxTimedOut, BuildOptions, Screen, Signature},
@@ -107,6 +107,15 @@ const SETTLE_WAIT: Duration = Duration::from_secs(5);
 const SETTLE_COMMANDS: &[&str] = &["tap", "swipe", "pinch", "button", "key", "launch", "rotate"];
 /// `wait`'s default and longest time.
 const WAIT_DEFAULT: Duration = Duration::from_secs(10);
+/// Input that only does something on a lit screen: an agent's is refused while it is off.
+const SCREEN_INPUT: &[&str] = &["tap", "swipe", "pinch", "touch", "key", "type", "paste"];
+
+/// Why, and what to do. Not "locked": a device without a passcode sleeps too, and `locked` is
+/// often unknown (PITFALLS #78).
+const SCREEN_OFF: &str = "the device's screen is off (it went to sleep, as it does on its own seconds after the lock screen shows): \
+     input does nothing there, screenshots are black, and `ui` shows the app under the lock screen. Don't wake or unlock \
+     it yourself: hand off with `devicesteer session handoff --reason \"wake and unlock the device\"`";
+
 /// How many swipes `scroll --until` makes by default, and at most.
 const SCROLL_PASSES: u32 = 8;
 const SCROLL_PASSES_MAX: u32 = 30;
@@ -178,6 +187,8 @@ impl Drop for TaskGuard {
 #[derive(Default)]
 struct Device {
     controller: Option<Controller>,
+    /// The client's [`Interrupt`] while one of its commands runs through `device_op`.
+    interrupt: Interrupt,
     /// Polls the controller's display while it is open.
     display_watch: Option<TaskGuard>,
     /// Set by the display poll when the controller's tunnel closed (PITFALLS #66); housekeeping
@@ -256,6 +267,8 @@ pub struct Daemon {
     to_viewer: mpsc::UnboundedSender<ViewerNote>,
     /// The lock state as last read, and when (PITFALLS #78).
     lock: StdMutex<Option<(LockState, Instant)>>,
+    /// Whether the screen was lit at the display poll's last reading, and when (PITFALLS #84).
+    lit: StdMutex<Option<(bool, Instant)>>,
     /// When input last went to the device, from any client: keep-awake leaves the device alone
     /// for [`KEEP_AWAKE_EVERY`] after it.
     last_input: StdMutex<Instant>,
@@ -282,6 +295,9 @@ struct Request {
     /// The client connection it came on (set by the daemon, not the client).
     #[serde(skip)]
     conn: u64,
+    /// Raised when that connection closes, also while this request runs (set by the daemon).
+    #[serde(skip)]
+    left: Interrupt,
 }
 
 /// Errors that mean the tunnel is gone: the cached session is dropped and the next request
@@ -402,6 +418,7 @@ impl Daemon {
             announced: StdMutex::new(None),
             to_viewer,
             lock: StdMutex::new(None),
+            lit: StdMutex::new(None),
             last_input: StdMutex::new(Instant::now()),
             keep_awake: StdMutex::new(None),
         })
@@ -448,7 +465,12 @@ impl Daemon {
         if dev.controller.is_none() {
             let session = Session::open(Some(&self.udid)).await?;
             let mode = if self.want_video(dev) { MediaMode::Video } else { MediaMode::InputOnly };
-            let poller = DisplayPoller::new(session.adapter().clone(), session.rsd().clone());
+            let mut poller = DisplayPoller::new(session.adapter().clone(), session.rsd().clone());
+            // Whether the screen is lit is known before the first command on the tunnel runs, not
+            // half a second later from the poll: that command may be input on a dark screen.
+            if let Ok((_, lit)) = poller.ask_lit().await {
+                self.lit_seen(lit);
+            }
             let watch = Watch {
                 lock: LockProbe::new(session.adapter().clone(), session.rsd().clone()),
                 awake: KeepAwake::new(session.adapter().clone(), session.rsd().clone()),
@@ -461,7 +483,9 @@ impl Daemon {
             dev.reopen_at = None;
             dev.controller = Some(Controller::new(session, mode));
         }
-        Ok(dev.controller.as_mut().expect("opened above"))
+        let c = dev.controller.as_mut().expect("opened above");
+        c.set_interrupt(dev.interrupt.clone());
+        Ok(c)
     }
 
     /// Follows the interface orientation while the device session is open, also between the CLI's
@@ -487,8 +511,14 @@ impl Daemon {
                 self.lock_seen(state);
             }
             self.keep_awake_tick(&mut watch).await;
-            match poller.ask().await {
-                Ok(d) => self.display_seen(d).await,
+            match poller.ask_lit().await {
+                Ok((display, lit)) => {
+                    self.lit_seen(lit);
+                    match display {
+                        Ok(d) => self.display_seen(d).await,
+                        Err(e) => tracing::debug!("display poll: {e:#}"),
+                    }
+                }
                 Err(e) if is_closed_tunnel(&e) => {
                     tracing::warn!("display poll: the tunnel closed: {e:#}");
                     lost.store(true, Ordering::Relaxed);
@@ -497,6 +527,25 @@ impl Daemon {
                 Err(e) => tracing::debug!("display poll: {e:#}"),
             }
         }
+    }
+
+    fn lit_seen(&self, lit: Option<bool>) {
+        let mut cur = self.lit.lock().unwrap();
+        match lit {
+            Some(lit) => {
+                if cur.is_none_or(|(was, _)| was != lit) {
+                    tracing::info!("screen: {}", if lit { "lit" } else { "off" });
+                }
+                *cur = Some((lit, Instant::now()));
+            }
+            None => *cur = None,
+        }
+    }
+
+    /// The screen is off: the device went to sleep (PITFALLS #84). Known only from a recent
+    /// reading; a device that doesn't say counts as lit.
+    fn screen_off(&self) -> bool {
+        self.lit.lock().unwrap().is_some_and(|(lit, at)| !lit && at.elapsed() < LOCK_FRESH)
     }
 
     fn lock_seen(&self, state: LockState) {
@@ -1114,6 +1163,11 @@ impl Daemon {
         if let Some(note) = note {
             r["note"] = json!(note);
         }
+        if self.screen_off() {
+            // A dark screen captures black: say why, rather than leave a black picture to puzzle over.
+            r["screen_off"] = json!(true);
+            r["note"] = json!(SCREEN_OFF);
+        }
         Ok(r)
     }
 
@@ -1130,10 +1184,21 @@ impl Daemon {
         // After the lock: the human may have touched or taken over while this waited for it.
         let note = self.check_agent(req)?;
         self.check_human(req)?;
+        // A command that waited for the lock while its client went away (a killed CLI) has nobody
+        // to answer: running it would drive the device for no one.
+        req.left.check()?;
         // A cached tunnel can have closed since the last command (PITFALLS #66): drop it and, when
         // the command is safe to repeat, run it once more on a new one. A tunnel just opened for
         // this command gets no second try: opening another would fail the same way.
         let cached = dev.controller.is_some();
+        if req.source == Source::Agent && SCREEN_INPUT.contains(&req.cmd.as_str()) {
+            // Opening the tunnel reads whether the screen is lit.
+            self.controller(&mut dev).await?;
+            if self.screen_off() {
+                bail!("{SCREEN_OFF}");
+            }
+        }
+        dev.interrupt = req.left.clone();
         let mut r = self.device_op_locked(&mut dev, req).await;
         if let Err(e) = &r
             && cached
@@ -1157,6 +1222,11 @@ impl Daemon {
         if dev.touch.is_some() && !dev.controller.as_ref().is_some_and(Controller::touching) {
             dev.touch = None;
             self.control.lock().unwrap().human_touching = false;
+        }
+        // Input the daemon sends on its own later (lifting a finger, a pulse) answers to no client.
+        dev.interrupt = Interrupt::default();
+        if let Some(c) = dev.controller.as_mut() {
+            c.set_interrupt(Interrupt::default());
         }
         if let Err(e) = &r
             && is_connection_error(e)
@@ -1521,6 +1591,10 @@ impl Daemon {
                 v["orientation"] = json!(orientation);
                 // Read on the display poll's tunnel while the reading ran (PITFALLS #78).
                 v["locked"] = json!(self.lock_state());
+                if self.screen_off() {
+                    v["screen_off"] = json!(true);
+                    v["note"] = json!(SCREEN_OFF);
+                }
                 v["ms"] = json!(began.elapsed().as_millis() as u64);
                 Ok(v)
             }
@@ -2238,6 +2312,9 @@ impl Daemon {
         }
         if matches!(action, "start" | "status") && let Some(o) = r.as_object_mut() {
             o.insert("locked".into(), json!(self.lock_state_now().await));
+            if self.screen_off() {
+                o.insert("screen_off".into(), json!(true));
+            }
             // On `start` the result is the session itself, whose `keep_awake` says it was asked for.
             if action == "status"
                 && let Some(k) = *self.keep_awake.lock().unwrap()
@@ -2315,10 +2392,26 @@ impl Daemon {
             }
         });
         let mut subscription: Option<(tokio::task::JoinHandle<()>, bool)> = None;
-        while let Ok(Some(msg)) = wire::read(&mut rd).await {
+        // Read on a task of its own, so the connection closing is seen while a request runs: a
+        // killed CLI's `scroll --until` or `type` then stops at its next swipe or key instead of
+        // going on for nobody (`Interrupt`, PITFALLS #85). Requests still run one at a time, in order.
+        let left = Interrupt::default();
+        let (in_tx, mut in_rx) = mpsc::channel::<Message>(64);
+        let reader = {
+            let left = left.clone();
+            tokio::task::spawn_local(async move {
+                while let Ok(Some(msg)) = wire::read(&mut rd).await {
+                    if in_tx.send(msg).await.is_err() {
+                        break;
+                    }
+                }
+                left.raise();
+            })
+        };
+        while let Some(msg) = in_rx.recv().await {
             let Message::Json(v) = msg else { continue };
             let req: Request = match serde_json::from_value(v) {
-                Ok(r) => Request { conn, ..r },
+                Ok(r) => Request { conn, left: left.clone(), ..r },
                 Err(e) => {
                     let _ = out_tx.send(Arc::new(Message::Json(json!({ "ok": false, "error": format!("bad request: {e}") })))).await;
                     continue;
@@ -2467,6 +2560,7 @@ impl Daemon {
                 let _ = self.sync_video(&mut dev).await;
             }
         }
+        reader.abort();
         drop(out_tx);
         let _ = writer.await;
         self.clients.fetch_sub(1, Ordering::Relaxed);

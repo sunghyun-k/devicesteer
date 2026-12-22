@@ -104,6 +104,8 @@ site/               The product homepage, devicesteer.sunghyunkim.com (download/
                     step, served by Vercel from this folder (production branch main); llms.txt
                     summarises the product for agents; images/ holds its pictures; fonts/ holds
                     Instrument Sans and IBM Plex Mono (OFL)
+vendor/jktcp/        A patched copy of idevice's TCP stack (`[patch.crates-io]`), until a release
+                    has the fix (docs/PITFALLS.md #86)
 THIRD_PARTY_NOTICES.md  Code adapted from other projects, with their licenses
 docs/PITFALLS.md    Numbered observations, cited from code as PITFALLS #N
 docs/SETUP.md       Device setup without Xcode: steps, detection, where the disk image comes from
