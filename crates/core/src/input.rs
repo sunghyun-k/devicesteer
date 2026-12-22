@@ -13,6 +13,10 @@
 
 use std::{
     collections::BTreeSet,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -278,6 +282,33 @@ struct Held {
     moved: bool,
 }
 
+/// Raised when nobody waits for the input any more: the client that asked for it went away
+/// (an agent's CLI killed mid-command). [`Input`] then starts no new contact or key press, so a
+/// `scroll --until` or a long `type` doesn't go on driving the device for nobody. A gesture
+/// already down still finishes through its release: a finger or key left down is worse (PITFALLS
+/// #85).
+#[derive(Clone, Default, Debug)]
+pub struct Interrupt(Arc<AtomicBool>);
+
+impl Interrupt {
+    pub fn raise(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn raised(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+
+    /// The error a refused input returns. It says neither "connection" nor "tunnel": those words
+    /// make the daemon drop the device's tunnel, which is fine.
+    pub fn check(&self) -> Result<()> {
+        if self.raised() {
+            bail!("input stopped: the client that sent this command went away before it finished");
+        }
+        Ok(())
+    }
+}
+
 /// An open HID connection, ready for touches.
 pub struct Input {
     hid: UniversalHidServiceClient<Box<dyn ReadWrite>>,
@@ -296,6 +327,9 @@ pub struct Input {
     keys_down: BTreeSet<u8>,
     /// The hardware keyboard we attached, while it is (see [`Input::connect_keyboard`]).
     hardware: Option<MainKeyboardService>,
+    /// Checked before every new contact or key press of a gesture or keystroke this sends on its
+    /// own (not the viewer's live touches and keys, whose client is there to lift them).
+    pub(crate) interrupt: Interrupt,
 }
 
 /// The keyboard surface every universalhidservice connection gets (old PITFALLS #11).
@@ -364,6 +398,7 @@ impl Input {
             keyboard,
             keys_down: BTreeSet::new(),
             hardware: None,
+            interrupt: Interrupt::default(),
         };
         // A "finger up" with no finger down does nothing, but the first report on a new
         // connection is sometimes lost and takes a gesture with it (PITFALLS #8).
@@ -496,6 +531,7 @@ impl Input {
             if i > 0 {
                 tokio::time::sleep(MULTI_TAP_GAP).await;
             }
+            self.interrupt.check()?;
             if let [(x, y)] = points[..] {
                 self.report(TOUCHSCREEN_STATE_CONTACT, x, y).await?;
                 on_contact();
@@ -524,6 +560,7 @@ impl Input {
         self.lift().await?;
         let report = |t: f64| pinch.at(t).map(|p| display.report_point(p));
         self.gap().await;
+        self.interrupt.check()?;
         let mut last = report(0.0);
         self.contacts_report(&contacts(&last, true)).await?;
         let moved: Result<()> = async {
@@ -590,6 +627,7 @@ impl Input {
         };
         let edge = edge.digitizer();
         self.gap().await;
+        self.interrupt.check()?;
         let indigo = self.indigo.as_mut().expect("connected above");
         if let Err(e) = indigo.send_digitizer(share(from), None, DigitizerEventType::Start, edge, target).await {
             tracing::warn!("edge swipe: indigo digitizer event failed ({e:?}); sending touchscreen reports");
@@ -652,6 +690,7 @@ impl Input {
         self.lift().await?;
         let (from, to) = (display.report_point(from), display.report_point(to));
         self.gap().await;
+        self.interrupt.check()?;
         let steps = (duration.as_millis() / DRAG_STEP.as_millis()).clamp(4, 240) as u32;
         let start = Instant::now();
         let mut last = from;
@@ -713,6 +752,7 @@ impl Input {
 
     /// Presses and releases a hardware button.
     pub async fn button(&mut self, button: Button) -> Result<()> {
+        self.interrupt.check()?;
         self.connect_indigo().await?;
         let indigo = self.indigo.as_mut().expect("connected above");
         let (page, usage, hold) = button.usage();
@@ -754,6 +794,7 @@ impl Input {
     /// first, then the key, then the key up, then the modifiers. A modifier sent in the same
     /// report as its key was sometimes missed (old PITFALLS #18: cmd+v typed a Hangul letter).
     pub async fn press(&mut self, stroke: &Stroke) -> Result<()> {
+        self.interrupt.check()?;
         self.release_keys().await?;
         let mods = stroke.modifiers.clone();
         if !mods.is_empty() {

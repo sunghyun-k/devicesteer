@@ -124,6 +124,12 @@ device doesn't say (some iOS builds don't). Don't read `null` as unlocked. A loc
 user: hand off with `session handoff --reason "unlock the device"`; never try to unlock it yourself.
 If `ui` fails with no reading in time, the error says whether the device reports itself locked.
 
+The screen also goes dark on its own (seconds after the lock screen shows, or after Auto-Lock),
+with or without a passcode. Then `ui`, `screenshot` and `session status` print `screen_off: true`
+(and `ui` still lists the app under the lock screen; don't act on it), and tap, swipe, pinch, key,
+type and paste are refused. Hand off with `session handoff --reason "wake and unlock the device"`;
+don't press buttons to wake it yourself.
+
 ### Owners and what they mean for you
 
 `session status` shows the session's `owner`:

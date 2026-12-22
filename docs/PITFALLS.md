@@ -15,12 +15,12 @@ Everything here was observed on real devices. Code comments cite entries as `PIT
 | Topic | Entries |
 |---|---|
 | Screen streams (displayservice) | #1, #2, #7, #11, #13, #27, #28, #65, #83 |
-| Connection and tunnel | #3, #4, #16, #50, #55 |
-| Screenshots | #5 |
-| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76, #77, #79 |
-| Display info | #9, #27, #70, #73, #78, #79, #82 |
-| Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71, #78, #79, #80 |
-| Daemon | #14, #23, #77, #78, #83 |
+| Connection and tunnel | #3, #4, #16, #50, #55, #86 |
+| Screenshots | #5, #84 |
+| Touch and HID input | #6, #7, #8, #17, #18, #27, #34, #35, #36, #39, #58, #65, #76, #77, #79, #84, #85 |
+| Display info | #9, #27, #70, #73, #78, #79, #82, #84 |
+| Accessibility tree | #10, #12, #19, #20, #21, #22, #25, #27, #61, #62, #65, #70, #71, #78, #79, #80, #84 |
+| Daemon | #14, #23, #77, #78, #83, #84, #85 |
 | Device settings | #24 |
 | Viewer | #15, #18, #23, #26, #27, #29, #33, #34, #57, #64, #69, #83 |
 | Device setup (pairing, Developer Mode, DDI) | #30, #31, #32, #49, #55, #56, #59, #65, #74 |
@@ -1828,3 +1828,56 @@ What DeviceSteer does about it:
 Not yet checked: the front camera, Wi-Fi, an iPad, and the viewer's hidden-window pause on a
 device.
 
+
+### 84. A dark screen: input does nothing, and `ui` still shows the app
+
+Seen on an iPhone 14 with iOS 27.2.1 over USB. The device puts its screen to sleep on its own:
+seconds after the lock screen comes up (about 8 s, with nobody touching it) and after Auto-Lock in
+an app. While it is dark:
+
+- taps, swipes and keys "succeed" (the reports go out) and change nothing;
+- `ui` still reads an app's tree, the one under the lock screen, so a `scroll` reported `at_edge`
+  and a launch looked like it opened the app;
+- a screenshot is a black PNG (39 KB here instead of 2.7 MB);
+- `getlockstate` was refused (#78), so `locked` is `null` and keep-awake (#77) doesn't run;
+- an injected touch or a home press doesn't wake it; the side button (`button lock`) does.
+
+`getdisplayinfo` says it, even on a phone with one panel that reports no `active` (#9):
+`backlightState` was `off` while dark and `activeOn` after the side button, each time within the
+second (polled once a second through two sleeps). `display::lit` reads it (`None` when no panel
+reports it; a foldable is lit while either panel is, #73 saw `inactiveOn`).
+
+The daemon keeps it from the display poll (and reads it once when it opens the tunnel, before that
+command runs): an agent's tap, swipe, pinch, touch, key, type or paste is refused while the screen
+is off, with the hand-off the skill already asks for with a locked device; `ui`, `screenshot` and
+`session status` say `screen_off: true`. Buttons stay allowed. The human's input from the viewer
+is never refused.
+
+### 85. A killed CLI's command went on driving the device
+
+The daemon read a client's next request only after the current one returned, so it couldn't see a
+CLI that was killed mid-command (an agent's tool call cancelled or timed out). Seen on an iPhone 14:
+`scroll --until` killed after 2.5 s kept swiping (the list moved on for 15 s more), and `type` of
+150 letters killed after 6 s typed all 150. iphone-cli fixed the same (its #26 and #28, read only).
+
+Now each connection is read on a task of its own, which raises the connection's `Interrupt` when it
+closes. `device_op` refuses a request whose client is gone, and `Input` checks the interrupt before
+every new contact or key press it sends on its own (tap, drag, pinch, edge swipe, button, key
+stroke). A gesture already down finishes through its release, and `type` still detaches the
+keyboard it attached. After the fix the killed `scroll` stopped after its first swipe and the killed
+`type` at 77 letters. The viewer's live touches and keys aren't checked: its disconnect lifts them
+as before.
+
+### 86. The userspace TCP stack sent buffered bytes twice
+
+idevice's TCP stack (jktcp 0.1.8) drained a connection's write buffer only after `psh` had awaited
+the transport. `psh` already records the segment as sent (unacked, with the next sequence number)
+before that await, and the handle's `select!` drops the flush when a message comes in while the
+transport is busy. The bytes then stayed in the buffer and went out again under a new sequence
+number, a duplicate in the middle of the stream (XPC, HID or media control). iphone-cli found and
+fixed it (its #23, read only); its test reproduces it here: a 5-byte payload reached the peer twice.
+
+`vendor/jktcp` is jktcp 0.1.8 with that fix (drain before the first await) and the test, used
+through `[patch.crates-io]` in the root `Cargo.toml`. Drop it once a jktcp release has the fix.
+`cargo test --lib` in `vendor/jktcp` runs its tests (`local_tcp` and `handle_speed` need root for a TUN
+device and fail without it, as they do on the release).

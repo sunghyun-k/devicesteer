@@ -140,8 +140,9 @@ devicesteer session finish  --udid <UDID>
 
 Output is JSON. Device commands go through a per-device daemon that the first command starts
 (`daemon status`, `daemon stop`). `ui` and `session status` say whether the device is `locked`
-(null when it doesn't say), and `session start --keep-awake` keeps it from locking itself while
-the agent drives. `screenshot` saves an 8-bit PNG; `--raw` keeps the device's
+(null when it doesn't say) and whether its screen has gone dark (`screen_off`, when an agent's
+touches and keys are refused), and `session start --keep-awake` keeps it from locking itself while
+the agent drives. A command whose CLI is killed stops at its next touch or key. `screenshot` saves an 8-bit PNG; `--raw` keeps the device's
 16-bit one. `devicesteer --help` lists every command.
 
 While an agent drives a device, or the viewer shows its screen, the device's camera is unavailable
