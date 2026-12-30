@@ -1,12 +1,13 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "build": {
-    "beforeBuildCommand": "npm run build && npm run build:cli"
+    "beforeBuildCommand": "npm run build:notices && npm run build && npm run build:cli"
   },
   "bundle": {
     "externalBin": ["binaries/devicesteer"],
     "resources": {
-      "../../skills/devicesteer/": "skills/devicesteer/"
+      "../../skills/devicesteer/": "skills/devicesteer/",
+      "THIRD_PARTY_LICENSES.txt": "THIRD_PARTY_LICENSES.txt"
     }
   }
 }

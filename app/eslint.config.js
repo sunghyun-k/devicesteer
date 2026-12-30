@@ -20,7 +20,7 @@ export default defineConfig(
     },
   },
   {
-    files: ["*.config.{ts,js}"],
+    files: ["*.config.{ts,js}", "notices/*.mjs"],
     languageOptions: { globals: globals.node },
   },
 );

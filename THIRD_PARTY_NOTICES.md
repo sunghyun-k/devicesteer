@@ -3,6 +3,11 @@
 DeviceSteer adapts code from the projects below. Files that copy or closely follow their code say
 so at the top, with the source path.
 
+The packages DeviceSteer depends on (Rust crates, npm packages) aren't listed here. Their licenses,
+with this file, are in `THIRD_PARTY_LICENSES.txt` inside every macOS and Windows build:
+`DeviceSteer.app/Contents/Resources/` on macOS, the install folder on Windows.
+`app/notices/generate.mjs` writes it from the lockfiles.
+
 ## iphone-cli
 
 <https://github.com/HyunSeob/iphone-cli>

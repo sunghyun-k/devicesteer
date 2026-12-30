@@ -91,8 +91,10 @@ app/                Tauri v2 viewer: React + TypeScript front end built with Vit
                     settings.html (the Settings window). See "The viewer front end" below
 app/src-tauri/      Tauri shell (workspace member), a daemon client. agent_setup.rs serves the
                     Agents pane (crates/agents makes the links); tauri.bundle.conf.json adds the CLI and the skill to
-                    bundles. A new command also goes in build.rs's COMMANDS and the
+                    bundles, with the licenses file. A new command also goes in build.rs's COMMANDS and the
                     capabilities/*.json of each window that calls it, or the window can't
+app/notices/        generate.mjs: writes THIRD_PARTY_LICENSES.txt, the licenses of all dependencies, for
+                    each bundle, from the lockfiles; texts/ has those a package doesn't ship itself
 scripts/            build-cli.sh (the CLI for the bundle), release.sh (release Mac only),
                     check-version.sh (shared with CI), install.sh (macOS terminal installer) and
                     install.ps1 (Windows PowerShell installer), both attached to releases
@@ -106,7 +108,8 @@ site/               The product homepage, devicesteer.sunghyunkim.com (download/
                     Instrument Sans and IBM Plex Mono (OFL)
 vendor/jktcp/        A patched copy of idevice's TCP stack (`[patch.crates-io]`), until a release
                     has the fix (docs/PITFALLS.md #86)
-THIRD_PARTY_NOTICES.md  Code adapted from other projects, with their licenses
+THIRD_PARTY_NOTICES.md  Code adapted from other projects, with their licenses (dependencies:
+                    app/notices/)
 docs/PITFALLS.md    Numbered observations, cited from code as PITFALLS #N
 docs/SETUP.md       Device setup without Xcode: steps, detection, where the disk image comes from
 docs/RELEASING.md   Signing, notarizing and publishing a release; the updater key
@@ -181,7 +184,10 @@ npm run bundle -- --bundles app                # macOS .app with the CLI and ski
 ```
 
 Bundles go through `npm run bundle`, which adds `app/src-tauri/tauri.bundle.conf.json`: it builds
-the CLI for the target (`scripts/build-cli.sh`) and bundles it with the skill. A plain `tauri
+the CLI for the target (`scripts/build-cli.sh`) and bundles it with the skill and the third-party
+licenses (`app/notices/generate.mjs`). A new or updated dependency can stop it there, when it has no
+license text or a license that isn't permissive: see "Third-party licenses" in `docs/RELEASING.md`.
+A plain `tauri
 build` makes an app without them, whose Settings window (Agents) says so. Releases are made only on the release
 Mac with `scripts/release.sh`; see `docs/RELEASING.md`. Never commit the updater's private key or
 anything else from that Mac's keychain.

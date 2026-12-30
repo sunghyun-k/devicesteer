@@ -38,8 +38,10 @@ The app is universal (arm64 + x86_64). Inside it:
   daemon`). Tauri's `externalBin`, built by `scripts/build-cli.sh`.
 - `Contents/Resources/skills/devicesteer/`: the agent skill (`skills/devicesteer` in this
   repository).
+- `Contents/Resources/THIRD_PARTY_LICENSES.txt`: the licenses of everything in the build (see
+  "Third-party licenses" below).
 
-Both extras come from `app/src-tauri/tauri.bundle.conf.json`, which bundling passes with
+These extras come from `app/src-tauri/tauri.bundle.conf.json`, which bundling passes with
 `--config`. They are not in `tauri.conf.json` because Tauri's build script requires every
 `externalBin` to exist, which would break `cargo build` and `tauri dev` before the CLI is built.
 
@@ -47,9 +49,30 @@ The app's Settings window (Agents) links `~/.local/bin/devicesteer` and each age
 through `~/.local/share/devicesteer/current` (see `crates/agents/src/lib.rs` for why), so
 an update replaces the CLI and the skill along with the app.
 
-The Windows installer puts the same three in the app's folder (`%LOCALAPPDATA%\DeviceSteer` by
-default, per user): `devicesteer-app.exe`, `devicesteer.exe` next to it, and
-`skills\devicesteer\`. `app/src-tauri/windows/installer-hooks.nsh` adds to Tauri's installer.
+The Windows installer puts the same four in the app's folder (`%LOCALAPPDATA%\DeviceSteer` by
+default, per user): `devicesteer-app.exe`, `devicesteer.exe` next to it,
+`skills\devicesteer\` and `THIRD_PARTY_LICENSES.txt`. `app/src-tauri/windows/installer-hooks.nsh`
+adds to Tauri's installer.
+
+### Third-party licenses
+
+`npm run bundle` and `scripts/release.sh` first run `app/notices/generate.mjs` (`npm run
+build:notices` runs it alone), which writes `app/src-tauri/THIRD_PARTY_LICENSES.txt` (ignored by
+git). It holds DeviceSteer's `LICENSE`, `THIRD_PARTY_NOTICES.md`, and the license texts of the crates
+linked into the viewer and the CLI (`cargo tree` for the macOS and Windows targets, without build
+dependencies and procedural macros), of the npm packages in the pages, of the Rust standard library
+(from the toolchain, which must come from rustup) and of the Windows installer's own code. It needs
+Node.js, cargo and the packages from `npm ci`, no other tool.
+
+It stops the build, and names the package, when a package:
+
+- **has no license text.** Take the text from the package's repository, put it in
+  `app/notices/texts/` and add it to `SUPPLIED` in `generate.mjs`. Entries name exact versions, so
+  updating such a package asks for a look again.
+- **has a license that isn't permissive.** Decide whether to ship it; if so, add it to `REVIEWED`.
+
+The Windows installer's code (NSIS and Tauri's plugin for it) is in no lockfile: when a new
+`@tauri-apps/cli` brings other versions, update `INSTALLER` there.
 
 ## One-time setup on the release Mac
 
@@ -124,7 +147,8 @@ runner, which holds no secret.
 
    1. builds the universal app with `tauri build`, signing the app and the bundled CLI with the
       hardened runtime;
-   2. checks the bundle (both architectures, the CLI's version, the skill, the signatures);
+   2. checks the bundle (both architectures, the CLI's version, the skill, the third-party
+      licenses, the signatures);
    3. notarizes the app with `xcrun notarytool --keychain-profile devicesteer-notary` and staples
       it;
    4. archives the stapled app as `DeviceSteer.app.tar.gz` and signs it for the updater, bound to
@@ -196,4 +220,5 @@ runner, which holds no secret.
   secrets, but then the key would live in two places, one of them a CI service. Signing on the
   Mac costs a download and an upload per release.
 - **Installer contents** are checked by the workflow with 7-Zip (`devicesteer-app.exe`,
-  `devicesteer.exe`, `skills\devicesteer\SKILL.md`), as is the CLI's `--version`.
+  `devicesteer.exe`, `skills\devicesteer\SKILL.md`, `THIRD_PARTY_LICENSES.txt`), as is
+  the CLI's `--version`.

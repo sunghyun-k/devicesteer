@@ -1,5 +1,5 @@
-# Builds the Windows installer (NSIS, x64) with the CLI and the skill inside, and checks what is in
-# it. Runs on pull requests and pushes to main that touch what goes into the app, by hand, and as
+# Builds the Windows installer (NSIS, x64) with the CLI, the skill and the third-party licenses
+# inside, and checks what is in it. Runs on pull requests and pushes to main that touch what goes into the app, by hand, and as
 # the build step of release-windows.yml (workflow_call), which attaches the result to a draft
 # release. The installer is kept as a workflow artifact for a week, to try it on a Windows PC.
 #
@@ -13,6 +13,9 @@ on:
       - "app/**"
       - "crates/**"
       - "skills/**"
+      - "vendor/**"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/build-cli.sh"
@@ -25,6 +28,9 @@ on:
       - "app/**"
       - "crates/**"
       - "skills/**"
+      - "vendor/**"
+      - "LICENSE"
+      - "THIRD_PARTY_NOTICES.md"
       - "Cargo.toml"
       - "Cargo.lock"
       - "scripts/build-cli.sh"
@@ -93,7 +99,8 @@ jobs:
         run: npm ci
 
       # `npm run bundle` adds tauri.bundle.conf.json: its beforeBuildCommand builds the CLI with
-      # scripts/build-cli.sh (under Git for Windows' sh) and bundles it with the skill.
+      # scripts/build-cli.sh (under Git for Windows' sh) and bundles it with the skill and the
+      # licenses file, which app/notices/generate.mjs writes first.
       # --- SignPath, once approved: the installer can't be signed from the outside only, the exes
       # --- inside it must be signed before NSIS packs them. Replace this step with:
       #   1. npm run bundle -- --no-bundle            (builds devicesteer-app.exe and the CLI)
@@ -134,9 +141,9 @@ jobs:
           done
 
           # 7-Zip reads NSIS installers: check the CLI and the skill are inside, where
-          # agent_setup.rs looks for them (next to the app, and under skills\).
+          # agent_setup.rs looks for them (next to the app, and under skills\), and the licenses.
           listing=$(7z l "$setup" | tr -d '\r')
-          for f in devicesteer-app.exe devicesteer.exe 'skills\devicesteer\SKILL.md'; do
+          for f in devicesteer-app.exe devicesteer.exe 'skills\devicesteer\SKILL.md' THIRD_PARTY_LICENSES.txt; do
             grep -qiF -- "$f" <<<"$listing" || { echo "$listing"; echo "the installer lacks $f"; exit 1; }
           done
 
@@ -165,9 +172,10 @@ jobs:
           New-Item -ItemType Directory -Force (Join-Path $dir 'remote-pairing') | Out-Null
           Set-Content (Join-Path $dir 'remote-pairing\test.plist') 'test'
           Install
-          foreach ($f in 'devicesteer-app.exe', 'devicesteer.exe', 'skills\devicesteer\SKILL.md', 'uninstall.exe') {
+          foreach ($f in 'devicesteer-app.exe', 'devicesteer.exe', 'skills\devicesteer\SKILL.md', 'THIRD_PARTY_LICENSES.txt', 'uninstall.exe') {
             if (-not (Test-Path (Join-Path $dir $f))) { Get-ChildItem -Recurse $dir; throw "the install lacks $f" }
           }
+          if (-not (Select-String -Quiet -Path (Join-Path $dir 'THIRD_PARTY_LICENSES.txt') -Pattern '^idevice ')) { throw 'THIRD_PARTY_LICENSES.txt lacks idevice' }
           & (Join-Path $dir 'devicesteer.exe') --version
           # install.ps1 runs `agents install` from here: the installed CLI must find its app.
           $agents = & (Join-Path $dir 'devicesteer.exe') agents status | Out-String | ConvertFrom-Json
@@ -207,7 +215,7 @@ jobs:
           $p = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S', "_?=$dir" -Wait -PassThru
           if ($p.ExitCode -ne 0) { throw "the uninstaller exited with $($p.ExitCode)" }
           if (-not $daemon.HasExited) { throw 'the uninstall left the CLI process running' }
-          foreach ($f in 'devicesteer-app.exe', 'devicesteer.exe', 'skills\devicesteer\SKILL.md') {
+          foreach ($f in 'devicesteer-app.exe', 'devicesteer.exe', 'skills\devicesteer\SKILL.md', 'THIRD_PARTY_LICENSES.txt') {
             if (Test-Path (Join-Path $dir $f)) { throw "the uninstall left $f" }
           }
           if (-not (Test-Path (Join-Path $state 'remote-pairing\test.plist'))) { throw 'the uninstall deleted the state' }

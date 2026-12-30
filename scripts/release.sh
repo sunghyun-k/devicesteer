@@ -171,6 +171,7 @@ for arch in arm64 x86_64; do
   lipo -archs "$app/Contents/MacOS/devicesteer-app" | grep -qw "$arch" || die "the app binary lacks $arch"
 done
 [ -f "$app/Contents/Resources/skills/devicesteer/SKILL.md" ] || die "the skill is missing from the bundle"
+grep -q '^idevice ' "$app/Contents/Resources/THIRD_PARTY_LICENSES.txt" || die "the third-party licenses are missing from the bundle"
 [ "$("$cli" --version | awk '{print $2}')" = "$version" ] || die "the bundled CLI reports another version"
 codesign --verify --deep --strict "$app" || die "the app's signature doesn't verify"
 # Captured first: with pipefail, `grep -q` quitting early would fail the pipeline on SIGPIPE.
