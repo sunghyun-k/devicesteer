@@ -18,6 +18,6 @@ export default defineConfig({
     rollupOptions: { input: { main: resolve(import.meta.dirname, "index.html"), settings: resolve(import.meta.dirname, "settings.html") } },
   },
   test: {
-    include: ["src/**/*.test.ts"],
+    include: ["src/**/*.test.ts", "notices/*.test.mjs"],
   },
 });
